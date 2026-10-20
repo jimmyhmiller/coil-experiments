@@ -165,7 +165,7 @@ def main():
     out.append('')
     # monotonic-clock timer so each program reports its own COMPUTE time (the actual
     # evaluation), separate from process startup/teardown that a wall-clock also sees.
-    out.append('(extern clock_gettime :cc c [i32 (ptr i8)] (-> i32))')       # CLOCK_MONOTONIC = 6
+    out.append('(extern clock_gettime :cc (coil.cc.C) [i32 (ptr i8)] (-> i32))')       # CLOCK_MONOTONIC = 6
     out.append('(defn ts-buf [] (-> (ptr (array i64 2))) (alloc-static (array i64 2)))')
     out.append('(defn now-ns [] (-> i64) (let [ts (ts-buf)] '
                '(do (clock_gettime 6 (cast (ptr i8) ts)) '

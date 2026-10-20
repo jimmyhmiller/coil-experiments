@@ -41,7 +41,7 @@ def source(gui=False, version=1, broken=False, migrate=False):
         initial = "(Visible)"
     migration = "(migrate State enabled old (if old (Visible) (Hidden)))" if migrate else ""
     imports = '(import "proof.window" :as window)' if gui else ""
-    main_thread = "(extern pthread_main_np :cc c [] (-> i32))" if gui else ""
+    main_thread = "(extern pthread_main_np :cc (coil.cc.C) [] (-> i32))" if gui else ""
     thread_value = "(primitive/cast i64 (pthread_main_np))" if gui else "1"
     render = """
       (window/window-begin-frame!)
@@ -53,10 +53,10 @@ def source(gui=False, version=1, broken=False, migrate=False):
 (import "coil.primitive" :as primitive)
 (import "proof.logic" :as logic)
 {imports}
-(extern usleep :cc c [i32] (-> i32))
-(extern printf :cc c [(ptr i8) ...] (-> i32))
-(extern fflush :cc c [(ptr i8)] (-> i32))
-(extern abort :cc c [] (-> void))
+(extern usleep :cc (coil.cc.C) [i32] (-> i32))
+(extern printf :cc (coil.cc.C) [(ptr i8) ...] (-> i32))
+(extern fflush :cc (coil.cc.C) [(ptr i8)] (-> i32))
+(extern abort :cc (coil.cc.C) [] (-> void))
 {main_thread}
 {schema}
 {migration}

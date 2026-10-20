@@ -122,8 +122,11 @@ slice<u8>
 dyn<Allocator>
 Result<i64, Error>
 [i64, bool]
-fnptr<c, [i64], i64>
+fnptr<cc::C<>, [i64], i64>
 ```
+
+A function pointer's first argument is its calling convention, a
+`coil.cc.NativeCc` value: `cc::C<>` is `(cc/C)` under `use "coil.cc" with { as: cc }`.
 
 ## Modules and imports
 
@@ -211,8 +214,12 @@ fn users() -> i64 { 0 }
 
 ## Foreign declarations and exports
 
+An `extern` block's string is the Coil calling convention its functions use,
+written as Coil: `"(coil.cc.C)"`, or `"(cc/Fast)"` under `use "coil.cc" with
+{ as: cc }`. A block with no string uses the C convention.
+
 ```rust
-extern "c" {
+extern "(coil.cc.C)" {
     fn puts(text: ptr<i8>) -> i32;
     fn printf(format: ptr<i8>, ...) -> i32;
 }
