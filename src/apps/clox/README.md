@@ -13,12 +13,9 @@ messages, stack traces, and exit codes (65 compile / 70 runtime) match exactly.
 
 ## Build & run
 
-Build with the **self-hosted** `build/bin/coil` (it has the character-literal syntax the
-scanner uses — the Rust reference compiler does not):
-
 ```sh
 # from the repo root
-build/bin/coil build src/apps/clox/clox.coil -o /tmp/clox
+coil build src/apps/clox/clox.coil --release -o /tmp/clox
 /tmp/clox path/to/script.lox
 ```
 
