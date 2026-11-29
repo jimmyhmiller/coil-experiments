@@ -9,6 +9,7 @@
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
 (import "coil.cc" :as cc)
+(import "coil.mem" :as mem)
 
 ; ============================ libc FFI ======================================
 (extern write :cc (cc/C) [i32 (ptr i8) isize] (-> isize))
@@ -96,7 +97,7 @@
 (const U32_MASK 4294967295)
 
 ; ============================ core data types ===============================
-(defstruct Obj [(kind i64) (is-marked bool) (next (ptr Obj))])
+(defstruct Obj [(kind i32) (is-marked bool) (next (ptr Obj))])  ; 16 bytes, as in C
 
 ; Value is NaN-boxed into a single 64-bit word — exactly clox's representation
 ; (typedef uint64_t Value). A quiet-NaN with tag bits encodes nil/bool/obj;
@@ -110,16 +111,12 @@
 (const FALSE_VAL 0x7ffc000000000002)  ; QNAN | 2
 (const TRUE_VAL 0x7ffc000000000003)  ; QNAN | 3
 
-; f64<->i64 bit reinterpret (NOT a numeric cast). Uses a static scratch cell so
-; it never allocas (safe to inline into the VM loop, unlike alloc-stack).
-(defn bc-cell [] (-> (ptr i64))
-  (primitive/alloc-static i64))
+; f64<->i64 bit reinterpret (NOT a numeric cast): coil.mem's one-slot stack
+; round-trip, which LLVM folds to a register move.
 (defn f64-to-bits [(x f64)] (-> i64)
-  (set! (primitive/cast (ptr f64) (bc-cell)) x)
-  (load (bc-cell)))
+  (mem/f64-bits x))
 (defn bits-to-f64 [(b i64)] (-> f64)
-  (set! (bc-cell) b)
-  (load (primitive/cast (ptr f64) (bc-cell))))
+  (mem/bits->f64 b))
 
 (defn VNil [] (-> i64)
   NIL_VAL)
@@ -134,7 +131,19 @@
 (defstruct Chunk [(count i64) (capacity i64) (code (ptr u8)) (lines (ptr i64)) (constants ValueArray)])
 
 (defstruct Entry [(key (ptr ObjString)) (value i64)])
-(defstruct Table [(count i64) (capacity i64) (entries (ptr Entry))])
+; count and capacity are i32, as clox's ints: a Table is 16 bytes, so an
+; ObjInstance is 40 (clox's size) rather than 56.
+(defstruct Table [(count i32) (capacity i32) (entries (ptr Entry))])
+(defn table-count [(t (ptr Table))] (-> i64)
+  (primitive/cast i64 (.count t)))
+(defn table-capacity [(t (ptr Table))] (-> i64)
+  (primitive/cast i64 (.capacity t)))
+(defn set-table-count! [(t (ptr Table)) (n i64)] (-> i64)
+  (set! (.count t) (primitive/cast i32 n))
+  0)
+(defn set-table-capacity! [(t (ptr Table)) (n i64)] (-> i64)
+  (set! (.capacity t) (primitive/cast i32 n))
+  0)
 
 (defstruct ObjString [(obj Obj) (length i64) (chars (ptr u8)) (hash i64)])
 (defstruct ObjFunction [(obj Obj) (arity i64) (upvalue-count i64) (chunk Chunk) (name (ptr ObjString))])
@@ -185,7 +194,7 @@
   (primitive/cast (ptr Obj) (& v NOT_QNAN_SIGN)))
 
 (defn obj-kind [(v i64)] (-> i64)
-  (.kind (as-obj v)))
+  (primitive/cast i64 (.kind (as-obj v))))
 (defn is-obj-kind [(v i64) (k i64)] (-> bool)
   (if (is-obj v) (= (obj-kind v) k) false))
 (defn is-string [(v i64)] (-> bool)
@@ -202,7 +211,7 @@
 (const GC_HEAP_GROW_FACTOR 2)
 
 ; clox reallocate(pointer, oldSize, newSize) — with GC trigger.
-(defn reallocate [(pointer (ptr i8)) (old-size i64) (new-size i64)] (-> (ptr i8))
+(defn reallocate :inline (Always) [(pointer (ptr i8)) (old-size i64) (new-size i64)] (-> (ptr i8))
   (set! (.bytes-allocated (vm)) (+ (.bytes-allocated (vm)) (- new-size old-size)))
   (if (> new-size old-size)
       (if (or (!= (load (gc-stress-cell)) 0)
@@ -216,9 +225,9 @@
       (let [result (realloc pointer new-size)]
         (if (= (primitive/cast i64 result) 0) (do (exit (primitive/cast i32 1)) result) result))))
 
-(defn allocate-object [(size i64) (otype i64)] (-> (ptr Obj))
+(defn allocate-object :inline (Always) [(size i64) (otype i64)] (-> (ptr Obj))
   (let [object (primitive/cast (ptr Obj) (reallocate (primitive/cast (ptr i8) 0) 0 size))]
-    (set! (.kind object) otype)
+    (set! (.kind object) (primitive/cast i32 otype))
     (set! (.is-marked object) false)
     (set! (.next object) (load (field (vm) objects)))
     (set! (.objects (vm)) object)
@@ -296,15 +305,23 @@
   (- (.count (.constants chunk)) 1))
 
 ; ============================ stack =========================================
+; The VM's hot accesses -- stack slots, stack-top, a frame's ip -- go through
+; alias-load/alias-store!, the explicit promise C makes implicitly: a Value (i64)
+; store never overwrites a pointer. With it LLVM keeps stack-top and ip in
+; registers across pushes instead of reloading them after every store.
+(defn top-cell [] (-> (ptr (ptr i64)))
+  (field (vm) stack-top))
 (defn push [(value i64)] (-> i64)
-  (set! (load (field (vm) stack-top)) value)
-  (set! (.stack-top (vm)) (primitive/index (load (field (vm) stack-top)) 1))
-  0)
+  (let [top (primitive/alias-load (ptr i64) (top-cell))]
+    (primitive/alias-store! top value)
+    (primitive/alias-store! (top-cell) (primitive/index top 1))
+    0))
 (defn pop [] (-> i64)
-  (set! (.stack-top (vm)) (primitive/index (load (field (vm) stack-top)) -1))
-  (load (load (field (vm) stack-top))))
+  (let [top (primitive/index (primitive/alias-load (ptr i64) (top-cell)) -1)]
+    (primitive/alias-store! (top-cell) top)
+    (primitive/alias-load i64 top)))
 (defn peek [(distance i64)] (-> i64)
-  (load (primitive/index (load (field (vm) stack-top)) (- -1 distance))))
+  (primitive/alias-load i64 (primitive/index (primitive/alias-load (ptr i64) (top-cell)) (- -1 distance))))
 (defn reset-stack [] (-> i64)
   (set! (.stack-top (vm)) (primitive/index (field (vm) stack) 0))
   (set! (.frame-count (vm)) 0)
@@ -312,19 +329,19 @@
   0)
 
 ; ============================ Table =========================================
-(defn init-table [(table (ptr Table))] (-> i64)
-  (set! (.count table) 0)
-  (set! (.capacity table) 0)
+(defn init-table :inline (Always) [(table (ptr Table))] (-> i64)
+  (set-table-count! table 0)
+  (set-table-capacity! table 0)
   (set! (.entries table) (primitive/cast (ptr Entry) 0))
   0)
 (defn free-table [(table (ptr Table))] (-> i64)
   (reallocate (primitive/cast (ptr i8) (load (field table entries)))
               (* (primitive/sizeof Entry)
-                 (.capacity table))
+                 (table-capacity table))
               0)
   (init-table table))
 
-(defn find-entry [(entries (ptr Entry)) (capacity i64) (key (ptr ObjString))] (-> (ptr Entry))
+(defn find-entry :inline (Always) [(entries (ptr Entry)) (capacity i64) (key (ptr ObjString))] (-> (ptr Entry))
   (let [(mut index) (& (.hash key) (- capacity 1))
         (mut tombstone) (primitive/cast (ptr Entry) 0)
         (mut result) (primitive/cast (ptr Entry) 0)]
@@ -340,10 +357,10 @@
                     (set! index (& (+ (load index) 1) (- capacity 1)))))))
     (load result)))
 
-(defn table-get [(table (ptr Table)) (key (ptr ObjString)) (value (ptr i64))] (-> bool)
-  (if (= (.count table) 0)
+(defn table-get :inline (Always) [(table (ptr Table)) (key (ptr ObjString)) (value (ptr i64))] (-> bool)
+  (if (= (table-count table) 0)
       false
-      (let [entry (find-entry (load (field table entries)) (.capacity table) key)]
+      (let [entry (find-entry (load (field table entries)) (table-capacity table) key)]
         (if (= (primitive/cast i64 (load (field entry key))) 0)
             false
             (do (set! value (.value entry)) true)))))
@@ -358,9 +375,9 @@
                 (set! (.key (primitive/index entries (load i))) (primitive/cast (ptr ObjString) 0))
                 (set! (.value (primitive/index entries (load i))) (VNil))
                 (set! i (+ (load i) 1)))))
-    (set! (.count table) 0)
+    (set-table-count! table 0)
     (set! i 0)
-    (loop (if (>= (load i) (.capacity table))
+    (loop (if (>= (load i) (table-capacity table))
               (break)
               (let [entry (primitive/index (load (field table entries)) (load i))]
                 (if (= (primitive/cast i64 (load (field entry key))) 0)
@@ -368,33 +385,33 @@
                     (let [dest (find-entry entries capacity (load (field entry key)))]
                       (set! (.key dest) (load (field entry key)))
                       (set! (.value dest) (.value entry))
-                      (set! (.count table) (+ (.count table) 1))
+                      (set-table-count! table (+ (table-count table) 1))
                       (set! i (+ (load i) 1)))))))
     (reallocate (primitive/cast (ptr i8) (load (field table entries)))
                 (* (primitive/sizeof Entry)
-                   (.capacity table))
+                   (table-capacity table))
                 0)
     (set! (.entries table) entries)
-    (set! (.capacity table) capacity)
+    (set-table-capacity! table capacity)
     0))
 
 (defn table-set [(table (ptr Table)) (key (ptr ObjString)) (value i64)] (-> bool)
-  (if (> (* (+ (.count table) 1) 4) (* (.capacity table) 3))
-      (adjust-capacity table (grow-capacity (.capacity table)))
+  (if (> (* (+ (table-count table) 1) 4) (* (table-capacity table) 3))
+      (adjust-capacity table (grow-capacity (table-capacity table)))
       0)
-  (let [entry (find-entry (load (field table entries)) (.capacity table) key)
+  (let [entry (find-entry (load (field table entries)) (table-capacity table) key)
         is-new-key (= (primitive/cast i64 (load (field entry key))) 0)]
     (if (and is-new-key (is-nil (.value entry)))
-        (set! (.count table) (+ (.count table) 1))
+        (set-table-count! table (+ (table-count table) 1))
         0)
     (set! (.key entry) key)
     (set! (.value entry) value)
     is-new-key))
 
 (defn table-delete [(table (ptr Table)) (key (ptr ObjString))] (-> bool)
-  (if (= (.count table) 0)
+  (if (= (table-count table) 0)
       false
-      (let [entry (find-entry (load (field table entries)) (.capacity table) key)]
+      (let [entry (find-entry (load (field table entries)) (table-capacity table) key)]
         (if (= (primitive/cast i64 (load (field entry key))) 0)
             false
             (do
@@ -404,7 +421,7 @@
 
 (defn table-add-all [(from (ptr Table)) (to (ptr Table))] (-> i64)
   (let [(mut i) 0]
-    (loop (if (>= (load i) (.capacity from))
+    (loop (if (>= (load i) (table-capacity from))
               (break)
               (let [entry (primitive/index (load (field from entries)) (load i))]
                 (if (!= (primitive/cast i64 (load (field entry key))) 0)
@@ -414,9 +431,9 @@
   0)
 
 (defn table-find-string [(table (ptr Table)) (chars (ptr u8)) (length i64) (hash i64)] (-> (ptr ObjString))
-  (if (= (.count table) 0)
+  (if (= (table-count table) 0)
       (primitive/cast (ptr ObjString) 0)
-      (let [(mut index) (& hash (- (.capacity table) 1))
+      (let [(mut index) (& hash (- (table-capacity table) 1))
             (mut result) (primitive/cast (ptr ObjString) 0)
             (mut go) true]
         (loop (let [entry (primitive/index (load (field table entries)) (load index))]
@@ -432,7 +449,7 @@
                                     (= (mem-cmp (load (field k chars)) chars length) 0)))
                           (do (set! result k) (break))
                           0)))
-                (set! index (& (+ (load index) 1) (- (.capacity table) 1)))))
+                (set! index (& (+ (load index) 1) (- (table-capacity table) 1)))))
         (load result))))
 
 ; memcmp returning 0 iff equal over length bytes
@@ -526,7 +543,7 @@
     (set! (.name klass) name)
     (init-table (field klass methods))
     klass))
-(defn new-instance [(klass (ptr ObjClass))] (-> (ptr ObjInstance))
+(defn new-instance :inline (Always) [(klass (ptr ObjClass))] (-> (ptr ObjInstance))
   (let [instance (primitive/cast (ptr ObjInstance) (allocate-object (primitive/sizeof ObjInstance) OBJ_INSTANCE))]
     (set! (.klass instance) klass)
     (init-table (field instance fields))
@@ -1548,7 +1565,7 @@
       0)))
 
 ; call machinery — each returns bool (success). Failures call runtimeError.
-(defn call-closure [(closure (ptr ObjClosure)) (arg-count i64)] (-> bool)
+(defn call-closure :inline (Always) [(closure (ptr ObjClosure)) (arg-count i64)] (-> bool)
   (cond (!= arg-count (load (field (load (field closure function)) arity)))
           (do
             (w-cstr 2 c"Expected ")
@@ -1618,7 +1635,7 @@
           (runtime-error-trace)
           false)
         (call-closure (primitive/cast (ptr ObjClosure) (as-obj (load method))) arg-count))))
-(defn invoke [(name (ptr ObjString)) (arg-count i64)] (-> bool)
+(defn invoke :inline (Always) [(name (ptr ObjString)) (arg-count i64)] (-> bool)
   (let [receiver (peek arg-count)]
     (if (not (is-obj-kind receiver OBJ_INSTANCE))
         (do (runtime-error (primitive/cast (ptr u8) c"Only instances have methods.")) false)
@@ -1683,17 +1700,16 @@
     0))
 
 ; ---- READ_* helpers over the current frame ----
+(defn frame-ip [(frame (ptr CallFrame))] (-> (ptr u8))
+  (primitive/alias-load (ptr u8) (field frame ip)))
 (defn read-byte [(frame (ptr CallFrame))] (-> i64)
-  (let [b (primitive/cast i64 (load (load (field frame ip))))]
-    (set! (.ip frame) (primitive/index (load (field frame ip)) 1))
-    b))
+  (let [ip (frame-ip frame)]
+    (primitive/alias-store! (field frame ip) (primitive/index ip 1))
+    (primitive/cast i64 (load ip))))
 (defn read-short [(frame (ptr CallFrame))] (-> i64)
-  (set! (.ip frame) (primitive/index (load (field frame ip)) 2))
-  (| (<< (primitive/cast i64 (load (primitive/index (load (field frame ip)) -2))) 8)
-     (primitive/cast i64
-                     (load (primitive/index (load (field frame
-                                                         ip))
-                                            -1)))))
+  (let [ip (frame-ip frame)]
+    (primitive/alias-store! (field frame ip) (primitive/index ip 2))
+    (| (<< (primitive/cast i64 (load ip)) 8) (primitive/cast i64 (load (primitive/index ip 1))))))
 (defn read-constant [(frame (ptr CallFrame))] (-> i64)
   (load (primitive/index (load (field (field (frame-chunk frame) constants) values)) (read-byte frame))))
 (defn read-string [(frame (ptr CallFrame))] (-> (ptr ObjString))
@@ -1706,8 +1722,11 @@
   (load (primitive/index (load (field (load (field frame closure)) upvalues)) slot)))
 ; advance the current frame's ip by delta elements
 (defn jump-ip [(frame (ptr CallFrame)) (delta i64)] (-> i64)
-  (set! (.ip frame) (primitive/index (load (field frame ip)) delta))
+  (primitive/alias-store! (field frame ip) (primitive/index (frame-ip frame) delta))
   0)
+; a frame's local slot
+(defn frame-slot [(frame (ptr CallFrame)) (slot i64)] (-> (ptr i64))
+  (primitive/index (primitive/alias-load (ptr i64) (field frame slots)) slot))
 
 (defn run [] (-> i64)
   ; tmp-val is a reusable out-param slot, hoisted OUT of the loop: alloc-stack is
@@ -1724,13 +1743,11 @@
                   (= instruction OP_POP) (do (pop) 0)
                   (= instruction OP_GET_LOCAL)
                     (let [slot (read-byte (load frame))]
-                      (push (load (primitive/index (load (field (load frame)
-                                                                slots))
-                                                   slot)))
+                      (push (primitive/alias-load i64 (frame-slot (load frame) slot)))
                       0)
                   (= instruction OP_SET_LOCAL)
                     (let [slot (read-byte (load frame))]
-                      (store! (primitive/index (load (field (load frame) slots)) slot) (peek 0))
+                      (primitive/alias-store! (frame-slot (load frame) slot) (peek 0))
                       0)
                   (= instruction OP_GET_GLOBAL)
                     (let [name (read-string (load frame))
@@ -2009,7 +2026,7 @@
   0)
 (defn mark-table [(table (ptr Table))] (-> i64)
   (let [(mut i) 0]
-    (loop (if (>= (load i) (.capacity table))
+    (loop (if (>= (load i) (table-capacity table))
               (break)
               (let [entry (primitive/index (load (field table entries)) (load i))]
                 (mark-object (primitive/cast (ptr Obj) (load (field entry key))))
@@ -2018,7 +2035,7 @@
   0)
 (defn table-remove-white [(table (ptr Table))] (-> i64)
   (let [(mut i) 0]
-    (loop (if (>= (load i) (.capacity table))
+    (loop (if (>= (load i) (table-capacity table))
               (break)
               (let [entry (primitive/index (load (field table entries)) (load i))]
                 (if (and (!= (primitive/cast i64 (load (field entry key))) 0)
@@ -2029,7 +2046,7 @@
   0)
 
 (defn blacken-object [(object (ptr Obj))] (-> i64)
-  (let [k (.kind object)]
+  (let [k (primitive/cast i64 (.kind object))]
     (cond (= k OBJ_BOUND_METHOD)
             (let [bound (primitive/cast (ptr ObjBoundMethod) object)]
               (mark-value (load (field bound receiver)))
@@ -2062,8 +2079,8 @@
           (= k OBJ_UPVALUE) (mark-value (load (field (primitive/cast (ptr ObjUpvalue) object) closed)))
           0)))
 
-(defn free-object [(object (ptr Obj))] (-> i64)
-  (let [k (.kind object)]
+(defn free-object :inline (Always) [(object (ptr Obj))] (-> i64)
+  (let [k (primitive/cast i64 (.kind object))]
     (cond (= k OBJ_BOUND_METHOD)
             (do (reallocate (primitive/cast (ptr i8) object) (primitive/sizeof ObjBoundMethod) 0) 0)
           (= k OBJ_CLASS)
@@ -2144,7 +2161,7 @@
                                                      (.gray-count (vm))))))
             (break)))
   0)
-(defn sweep [] (-> i64)
+(defn sweep :inline (Always) [] (-> i64)
   (let [(mut previous) (primitive/cast (ptr Obj) 0)
         (mut object) (load (field (vm) objects))]
     (loop (if (= (primitive/cast i64 (load object)) 0)
