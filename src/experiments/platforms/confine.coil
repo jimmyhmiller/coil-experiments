@@ -1,0 +1,317 @@
+(module experiments.platforms.confine)
+
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.string" :use *)
+(import "coil.hashmap" :use *)
+(import "coil.arraylist" :use *)
+(import "coil.meta" :as meta)
+(import "coil.math" :use [max])
+(import "coil.result" :use [none?])
+
+;;; Platform confinement: a semantic check over the checked whole program.
+;;;
+;;; An application names one platform, a module that owns every effect: its
+;;; public operations are the only way out of the program. `confine` starts at
+;;; the entry `main` and follows the compiler's dependency facts
+;;; (`code-dependencies`) function by function, across every module, the
+;;; library's included. Reaching one of the platform's operations uses that
+;;; operation's authority, which the build must grant. Reaching an extern
+;;; anywhere else, or a function of the platform that is not one of its
+;;; operations, is refused. So is an unsafe primitive in a reachable function
+;;; of the program's own modules.
+;;;
+;;; An import is not an effect: what a module offers but `main` never reaches
+;;; does not count.
+;;;
+;;; Where the facts are not yet enough, the check refuses rather than guesses:
+;;; - unsafe primitives are not dependency facts, so a reachable function's
+;;;   expanded body is read for them, each call head resolved where it stands;
+;;; - a trait object or a generic dispatches to impl methods no fact names, so
+;;;   every impl method of the program's own modules counts as reached, and
+;;;   its calls are followed by what each one resolved to (`code-decl`);
+;;; - a call through a pointer could reach anything, so `call-ptr` is refused
+;;;   in the program's own code (taking a function's address is a fact, and
+;;;   is followed).
+;;;
+;;; The library is trusted to use primitives, not to perform effects: an extern
+;;; reached through it is refused like any other.
+
+(export confine)
+
+; The primitives the program's own code may not use. They reach outside the
+; language (llvm-ir, machine code, linker addresses, devices), forge a call
+; target (call-ptr, make-dyn), or take memory the platform did not give
+; (alloc-heap, free).
+(defn unsafe-primitive? [(name String)] (-> bool)
+  (or (= name "llvm-ir") (= name "machine-code") (= name "linker-address")
+      (= name "call-ptr") (= name "make-dyn")
+      (= name "alloc-heap") (= name "free")
+      (= name "volatile-load") (= name "volatile-store!")
+      (= name "alias-load") (= name "alias-store!") (= name "fence!")
+      (= name "write-register!") (= name "csr-read") (= name "csr-write!")
+      (= name "wfi!") (= name "mret!")))
+
+(defn byte-at [(s String) (i i64)] (-> i64)
+  (cast i64 (get s i)))
+
+;;; Where the last byte B of TEXT is, or -1.
+(defn last-index [(s String) (b i64)] (-> i64)
+  (let [(mut i) (- (len s) 1) (mut at) -1]
+    (while (and (>= i 0) (< at 0))
+      (when (= (byte-at s i) b) (set! at i))
+      (set! i (- i 1)))
+    at))
+
+;;; Everything after the last `.` or `/` of a symbol's text.
+(defn last-segment [(s String)] (-> String)
+  (let [at (max (last-index s 46) (last-index s 47))]
+    (if (< at 0) s (sub s (+ at 1) (len s)))))
+
+;;; The module of a qualified name: everything before its last `.`.
+(defn module-of [(s String)] (-> String)
+  (let [at (last-index s 46)]
+    (if (< at 0) "" (sub s 0 at))))
+
+(defn text [(c Code)] (-> String) (primitive/code-source c))
+
+(defstruct Op [(name String) (authority String)])
+
+(defstruct Cx
+  [(a (dyn alloc/Allocator))
+   (platform String)
+   (ops (ArrayList Op))
+   (grants (ArrayList String))
+   ; the authorities reached, each once
+   (used (ArrayList String))
+   ; qualified name -> its expanded definition, for the program's own modules
+   (bodies (HashMap String Code))
+   ; the program's own modules (not the library's), the platform's included
+   (own (HashMap String i64))
+   ; qualified name -> who reached it first ("" for a root)
+   (reached-from (HashMap String String))
+   (work (ArrayList String))
+   ; where to report what has no definition of its own to point at
+   (anchor Code)
+   (errors i64)])
+
+(defn op-authority [(cx (ref Cx)) (name String)] (-> (Option String))
+  (let [(mut found) (None [String])]
+    (for op (iter (.ops cx))
+      (when (= (format (.a cx) "{}.{}" (.platform cx) (.name op)) name)
+        (set! found (Some (.authority op)))))
+    found))
+
+(defn listed? [(xs (ref (ArrayList String))) (x String)] (-> bool)
+  (let [(mut yes) false]
+    (for y (iter xs) (when (= y x) (set! yes true)))
+    yes))
+
+;;; `main -> a -> b`: how NAME was reached.
+(defn path-to [(cx (ref Cx)) (name String)] (-> String)
+  (let [(mut chain) (ArrayList::new [String] (.a cx))
+        (mut at) name
+        (mut going) true]
+    (while going
+      (push! (mut chain) at)
+      (match (get (.reached-from cx) at)
+        (Some [from] (if (= (len from) 0) (set! going false) (set! at from)))
+        (None [] (set! going false))))
+    (let [(mut sb) (StringBuilder::new (.a cx))
+          (mut i) (- (len chain) 1)]
+      (while (>= i 0)
+        (push-str! (mut sb) (get chain i))
+        (when (> i 0) (push-str! (mut sb) " -> "))
+        (set! i (- i 1)))
+      (finish! (mut sb)))))
+
+;;; The node to report about NAME at: its definition, when it is the program's.
+(defn node-of [(cx (ref Cx)) (name String)] (-> Code)
+  (match (get (.bodies cx) name)
+    (Some [form] form)
+    (None [] (.anchor cx))))
+
+(defn refuse! [(cx (mut Cx)) (node Code) (message String)] (-> void)
+  (primitive/report node (format (.a cx) "platform confinement: {}" message))
+  (set! (.errors cx) (+ (.errors cx) 1)))
+
+(defn reach! [(cx (mut Cx)) (name String) (from String)] (-> void)
+  (unless (contains? (.reached-from cx) name)
+    (set! (mut (.reached-from cx)) name from)
+    (push! (mut (.work cx)) name)))
+
+; ---- the program's own definitions --------------------------------------------
+
+;;; Index the program's own modules: which they are, their functions' expanded
+;;; definitions and their impl methods (reached, as roots).
+(defn index! [(cx (mut Cx)) (modules Code)] (-> void)
+  (for m modules
+    (when (meta/user-module? m)
+      (let [module (text (get m 0))]
+        (set! (mut (.own cx)) module 1)
+        ; The platform's definitions are its own business: never read.
+        (for form (if (= module (.platform cx)) `() m)
+          (when (and (primitive/code-list? form) (> (len form) 1))
+            (let [head (get form 0)]
+              (cond
+                (= head `defn*)
+                  (set! (mut (.bodies cx)) (format (.a cx) "{}.{}" module (text (get form 1))) form)
+                (= head `impl)
+                  (for method form
+                    (when (and (primitive/code-list? method) (> (len method) 2)
+                               (primitive/code-sym? (get method 0))
+                               (primitive/code-vector? (get method 1)))
+                      (let [key (format (.a cx) "{}.impl {} {}" module
+                                        (text (get form 1)) (text (get method 0)))]
+                        (set! (mut (.bodies cx)) key method)
+                        (reach! (mut cx) key ""))))
+                :else 0))))))))
+
+; ---- following a function ------------------------------------------------------
+
+;;; Refuse an unsafe primitive anywhere in FORM, a reachable definition of the
+;;; program's own modules outside the platform. A call is asked what its head
+;;; resolves to there (`resolve-at`), so an alias such as
+;;; `(def ir primitive/llvm-ir)` or an `:as`/`:use` import is seen through.
+(defn scan-primitives! [(cx (mut Cx)) (name String) (form Code)] (-> void)
+  (when (and (primitive/code-list? form) (> (len form) 0))
+    (let [head (get form 0)]
+      (when (primitive/code-sym? head)
+        (match (primitive/resolve-at form head)
+          (primitive/ResolvesTo [q]
+            (let [resolved (text q)]
+              (when (and (= (module-of resolved) "coil.primitive")
+                         (unsafe-primitive? (last-segment resolved)))
+                (refuse! (mut cx) form
+                  (format (.a cx) "{} uses the unsafe primitive '{}'"
+                          (path-to cx name) resolved)))))
+          (_ 0))))
+    (for child form (scan-primitives! (mut cx) name child))))
+
+;;; Reach what each call in FORM resolved to: how an impl method, which has no
+;;; dependency facts of its own name, is followed.
+(defn follow-calls! [(cx (mut Cx)) (name String) (form Code)] (-> void)
+  (when (and (primitive/code-list? form) (> (len form) 0))
+    (match (primitive/code-decl form)
+      (primitive/Declared [module kind q signature]
+        (cond
+          ; A compiler primitive has no definition to follow; scan-primitives!
+          ; has judged it.
+          (= (text module) "coil.primitive") 0
+          :else
+            (match kind
+              ; A method is named as its impl's function is: `TRAIT$OWNER$NAME`,
+              ; or `inherent$OWNER$NAME`, from its signature
+              ; `([PARAM…] RET OWNER [TRAIT])`.
+              (primitive/MethodDecl []
+                (let [owner (text (get signature 2))
+                      method (last-segment (text q))
+                      impl-of (if (> (len signature) 3) (text (get signature 3)) "inherent")]
+                  (reach! (mut cx) (format (.a cx) "{}${}${}" impl-of owner method) name)))
+              (_ (reach! (mut cx) (text q) name)))))
+      (_ 0))
+    (for child form (follow-calls! (mut cx) name child))))
+
+(defn follow! [(cx (mut Cx)) (name String)] (-> void)
+  (let [from (match (get (.reached-from cx) name) (Some [f] f) (None [] ""))
+        from-platform (= (module-of from) (.platform cx))]
+    (match (op-authority cx name)
+      ; one of the platform's operations: its authority, and no further
+      (Some [authority]
+        (if (listed? (.grants cx) authority)
+            (unless (listed? (.used cx) authority) (push! (mut (.used cx)) authority))
+            (refuse! (mut cx) (node-of cx from)
+              (format (.a cx) "{} uses '{}', whose authority '{}' this build does not grant"
+                      (path-to cx name) name authority))))
+      (None [] (follow-other! (mut cx) name from from-platform)))))
+
+(defn follow-other! [(cx (mut Cx)) (name String) (from String) (from-platform bool)] (-> void)
+    (cond
+      ; anything else of the platform's is its own business
+      (= (module-of name) (.platform cx))
+        (unless from-platform
+          (refuse! (mut cx) (node-of cx from)
+            (format (.a cx) "{} reaches '{}', which is not one of the platform's operations"
+                    (path-to cx name) name)))
+      :else
+        (match (meta/definition-kind (primitive/code-symbol name))
+          (primitive/KindIs [kind]
+            (match kind
+              (primitive/Extern []
+                (refuse! (mut cx) (node-of cx from)
+                  (format (.a cx) "{} reaches the extern '{}', outside the platform {}"
+                          (path-to cx name) name (.platform cx))))
+              (_ (follow-facts! (mut cx) name))))
+          ; impl methods have no definition of their name
+          (_ (follow-facts! (mut cx) name)))))
+
+(defn follow-facts! [(cx (mut Cx)) (name String)] (-> void)
+  (let [own (get (.bodies cx) name)]
+    (match own
+      (Some [form]
+        (scan-primitives! (mut cx) name form)
+        (follow-calls! (mut cx) name form))
+      (None [] 0))
+    (match (meta/dependencies (primitive/code-symbol name))
+      (primitive/Answer [facts]
+        (for fact facts
+          (when (and (= (get fact 0) `function) (> (len fact) 1))
+            (reach! (mut cx) (text (get fact 1)) name))))
+      (_
+        ; An impl method of the program's own is followed by its calls above.
+        ; Anything else the check cannot see into is refused.
+        (when (and (none? own) (not (contains? (.own cx) (module-of name))))
+          (unless (or (contains? name "$") (contains? name ".impl "))
+            (refuse! (mut cx) (.anchor cx)
+              (format (.a cx) "{} reaches '{}', which the compiler has no dependency facts for"
+                      (path-to cx name) name))))))))
+
+; ---- the check -------------------------------------------------------------------
+
+;;; Check the program MODULES against PLATFORM, a declaration
+;;;
+;;;   (platform MODULE (OPERATION AUTHORITY)… (grants AUTHORITY…))
+;;;
+;;; and return what a checker returns.
+(defn confine [(modules Code) (platform Code)] (-> Code)
+  (let [a (alloc/malloc-allocator)
+        (mut cx) (Cx :a a
+                     :platform (text (get platform 1))
+                     :ops (ArrayList::new [Op] a)
+                     :grants (ArrayList::new [String] a)
+                     :used (ArrayList::new [String] a)
+                     :bodies (HashMap::new [String Code] a)
+                     :own (HashMap::new [String i64] a)
+                     :reached-from (HashMap::new [String String] a)
+                     :work (ArrayList::new [String] a)
+                     :anchor platform
+                     :errors 0)]
+    (let [(mut i) 2]
+      (while (< i (len platform))
+        (let [entry (get platform i)]
+          (if (= (get entry 0) `grants)
+              (let [(mut j) 1]
+                (while (< j (len entry))
+                  (push! (mut (.grants cx)) (text (get entry j)))
+                  (set! j (+ j 1))))
+              (push! (mut (.ops cx)) (Op :name (text (get entry 0)) :authority (text (get entry 1))))))
+        (set! i (+ i 1))))
+    (index! (mut cx) modules)
+    ; The entry is recorded as plain `main`; its body is the one `main` of the
+    ; program's own modules outside the platform.
+    (let [(mut mains) (ArrayList::new [String] a)]
+      (for key (iter (.bodies cx))
+        (when (and (= (last-segment key) "main") (not (contains? key ".impl ")))
+          (push! (mut mains) key)))
+      (if (= (len mains) 1)
+          (match (get (.bodies cx) (get mains 0))
+            (Some [form] (set! (mut (.bodies cx)) "main" form))
+            (None [] 0))
+          (refuse! (mut cx) platform
+            (format a "expected exactly one main in the program's own modules, found {}" (len mains)))))
+    (reach! (mut cx) "main" "")
+    (let [(mut k) 0]
+      (while (< k (len (.work cx)))
+        (follow! (mut cx) (get (.work cx) k))
+        (set! k (+ k 1))))
+    `0))
