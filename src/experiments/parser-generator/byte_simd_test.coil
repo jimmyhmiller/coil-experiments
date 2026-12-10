@@ -1,0 +1,201 @@
+(module experiments.parser-generator.byte-simd-test)
+(import "coil.primitive" :as p)
+(import "coil.simd" :as v)
+(import "experiments.parser-generator.byte-simd" :as emitter)
+(import "experiments.parser-generator.generator" :as generator)
+(import "experiments.parser-generator.runtime" :as runtime)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+
+(extern malloc [i64] (-> (ptr u8)))
+(extern free [(ptr u8)] (-> void))
+
+(defn* diagonal [] (-> Code)
+  (let [ranges (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) 16) (break)
+      (do (p/code-list-push! ranges `(range ~(* (load i) 17) ~(* (load i) 17)))
+          (set! i (+ (load i) 1))))) `(choice ~@(p/code-list-done ranges))))
+(defn* fixture [(kind Code)] (-> Code)
+  (cond (generator/symbol? kind "diagonal") (diagonal)
+        (generator/symbol? kind "digits") `(range 48 57)
+        (generator/symbol? kind "letters") `(choice (range 65 90) (range 97 122) (range 48 57) (lit "_") (lit "$"))
+        (generator/symbol? kind "pairs") `(choice (range 32 35) (range 42 42))
+        (generator/symbol? kind "triple") `(choice (range 0 0) (range 127 127) (range 255 255))
+        (generator/symbol? kind "empty") `(seq (not (any)) (any))
+        (generator/symbol? kind "full") `(any)
+        :else `(seq (not (choice (lit "\"") (lit "\\") (range 0 31))) (any))))
+(defn* classifiers [(name Code) (kind Code)] (-> Code)
+  (let [expression (fixture kind) members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+        bytes (p/fresh-identifier "bytes")]
+    (generator/clear-membership! members) (generator/add-class-membership! expression members)
+    (let [plan (emitter/classify members bytes)]
+      `(defn ~name [(~bytes (vec u8 16))] (-> u64)
+        (let* [~@(get plan 0)] (v/mask->bits ~(get plan 1)))))))
+(classifiers diagonal-lanes diagonal)
+(classifiers digit-lanes digits)
+(classifiers alpha-lanes letters)
+(classifiers negative-lanes quoted)
+(classifiers pair-lanes pairs)
+(classifiers triple-lanes triple)
+(classifiers empty-lanes empty)
+(classifiers full-lanes full)
+
+(deftest vector-classifiers-cover-every-byte-in-every-lane-including-two-table-banks
+  (let [storage (p/cast (ptr u8) (p/alloc-stack (array u8 16))) (mut base) 0]
+    (loop (if (>= (load base) 256) (break)
+      (let [(mut lane) 0 (mut diag) (cast u64 0) (mut digits) (cast u64 0)
+            (mut alpha) (cast u64 0) (mut negative) (cast u64 0)
+            (mut pairs) (cast u64 0) (mut triple) (cast u64 0)]
+        (loop (if (>= (load lane) 16) (break)
+          (let [n (% (+ (load base) (* (load lane) 37)) 256)
+                bit (p/ishl (cast u64 1) (cast u64 (load lane)))]
+            (store! (p/index storage (load lane)) (cast u8 n))
+            (if (= (p/iand n 15) (p/ishr n 4)) (set! diag (p/ior (load diag) bit)) 0)
+            (if (and (>= n 48) (<= n 57)) (set! digits (p/ior (load digits) bit)) 0)
+            (if (or (and (>= n 65) (<= n 90)) (and (>= n 97) (<= n 122))
+                    (and (>= n 48) (<= n 57)) (= n 95) (= n 36))
+              (set! alpha (p/ior (load alpha) bit)) 0)
+            (if (and (> n 31) (!= n 34) (!= n 92)) (set! negative (p/ior (load negative) bit)) 0)
+            (if (or (and (>= n 32) (<= n 35)) (= n 42)) (set! pairs (p/ior (load pairs) bit)) 0)
+            (if (or (= n 0) (= n 127) (= n 255)) (set! triple (p/ior (load triple) bit)) 0)
+            (set! lane (+ (load lane) 1)))))
+        (let [bytes (v/vloadu [u8 16] storage)]
+          (assert (= (diagonal-lanes bytes) (load diag)))
+          (assert (= (digit-lanes bytes) (load digits)))
+          (assert (= (alpha-lanes bytes) (load alpha)))
+          (assert (= (negative-lanes bytes) (load negative)))
+          (assert (= (pair-lanes bytes) (load pairs)))
+          (assert (= (triple-lanes bytes) (load triple)))
+          (assert (= (empty-lanes bytes) (cast u64 0)))
+          (assert (= (full-lanes bytes) (cast u64 65535))))
+        (set! base (+ (load base) 1)))))))
+
+(defn* parsers [(fast Code) (scalar Code) (tree Code) (kind Code)] (-> Code)
+  (let [expression (fixture kind)]
+  `(do
+    ~(generator/compile-parser fast `root `[(root (some ~expression))] false)
+    ;; A named child retains ordinary per-byte rule entry and cannot use the
+    ;; direct byte-run lowering. High depth budgets make it a scalar oracle.
+    ~(generator/compile-parser scalar `root `[(root (some (ref item))) (item ~expression)] false)
+    ~(generator/compile-parser tree `root `[(root (some ~expression))] true))))
+(parsers digits scalar-digits tree-digits digits)
+(parsers letters scalar-letters tree-letters letters)
+(parsers diagonal-run scalar-diagonal tree-diagonal diagonal)
+(parsers quoted scalar-quoted tree-quoted quoted)
+(parsers pairs scalar-pairs tree-pairs pairs)
+(parsers triple scalar-triple tree-triple triple)
+(parsers empty-run scalar-empty tree-empty empty)
+(parsers full-run scalar-full tree-full full)
+
+(generator/define-recognizer high-bit-set root
+  [(root (some (choice (range 0 0) (range 2 2) (range 4 4) (range 255 255))))])
+(generator/define-recognizer high-window-bit-set root
+  [(root (some (choice (range 192 192) (range 194 194) (range 196 196) (range 255 255))))])
+(tokenizer/define-lexer high-window-token
+  [(root (some (choice (range 192 192) (range 194 194) (range 196 196) (range 255 255))))]
+  [(emit 9 root)])
+
+(deftest byte-set-kernels-cover-the-highest-bitmap-and-window-bits
+  (let [bytes (p/cast (ptr u8) (p/alloc-stack (array u8 35))) (mut i) 0]
+    (loop (if (>= (load i) 34) (break)
+      (do (store! (p/index bytes (load i)) (cast u8 255)) (set! i (+ (load i) 1)))))
+    (store! (p/index bytes 34) (cast u8 97))
+    (let [result (high-bit-set (slice::new [u8] bytes 35) 1 1)]
+      (assert (.ok result)) (assert (= (.consumed result) 34)) (assert (= (.offset result) 34)))
+    ;; This class spans exactly 64 values. Its lexer FIRST guard exercises
+    ;; bit 63 of the scalar mask; interval contents use independent comparisons.
+    (set! i 0)
+    (loop (if (>= (load i) 256) (break)
+      (let [n (load i)
+            expected (if (or (= n 192) (= n 194) (= n 196) (= n 255)) 34 16)]
+        (store! (p/index bytes 16) (cast u8 n))
+        (let [result (high-window-bit-set (slice::new [u8] bytes 35) 1 1)]
+          (assert (.ok result)) (assert (= (.consumed result) expected))
+          (assert (= (.offset result) expected)) (assert (= (.error result) runtime/OK)))
+        (store! (p/index bytes 1) (cast u8 n))
+        (let [accepted (or (= n 192) (= n 194) (= n 196) (= n 255))
+              token (high-window-token (slice::new [u8] bytes 35) 1 1)]
+          (assert (= (.ok token) accepted))
+          (assert (= (.end token) (if accepted 34 1)))
+          (assert (= (.offset token) (if accepted 34 1))))
+        (store! (p/index bytes 1) (cast u8 255))
+        (set! i (+ (load i) 1)))))))
+
+(defn same [(a runtime/Result) (b runtime/Result)] (-> i64)
+  (assert (= (.ok a) (.ok b))) (assert (= (.consumed a) (.consumed b)))
+  (assert (= (.error a) (.error b))) (assert (= (.offset a) (.offset b))) 0)
+(defn compare [(source (slice u8)) (start i64)] (-> i64)
+  (same (digits source start 64) (scalar-digits source start 64))
+  (same (letters source start 64) (scalar-letters source start 64))
+  (same (diagonal-run source start 64) (scalar-diagonal source start 64))
+  (same (quoted source start 64) (scalar-quoted source start 64))
+  (same (pairs source start 64) (scalar-pairs source start 64))
+  (same (triple source start 64) (scalar-triple source start 64))
+  (same (empty-run source start 64) (scalar-empty source start 64))
+  (same (full-run source start 64) (scalar-full source start 64)) 0)
+
+(deftest vector-runs-preserve-prefix-and-farthest-results-at-all-block-boundaries
+  (let [storage (p/cast (ptr u8) (p/alloc-stack (array u8 128))) (mut fill) 0]
+    (loop (if (>= (load fill) 5) (break)
+      (let [value (cond (= (load fill) 0) 51 (= (load fill) 1) 65 (= (load fill) 2) 0 (= (load fill) 3) 255 :else 33)
+            (mut i) 0]
+        (loop (if (>= (load i) 128) (break)
+          (do (store! (p/index storage (load i)) (cast u8 value)) (set! i (+ (load i) 1)))))
+        (let [(mut length) 0]
+          (loop (if (> (load length) 96) (break)
+            (let [(mut start) 0]
+              (loop (if (> (load start) 31) (break)
+                (do (compare (slice::new [u8] storage (+ (load length) (load start))) (load start))
+                    (set! start (+ (load start) 1)))))
+              (set! length (+ (load length) 1))))))
+        (set! fill (+ (load fill) 1))))))
+  (let [storage (p/cast (ptr u8) (p/alloc-stack (array u8 96))) (mut value) 0]
+    (loop (if (>= (load value) 256) (break)
+      (let [(mut i) 0]
+        (loop (if (>= (load i) 96) (break)
+          (do (store! (p/index storage (load i)) (cast u8 51)) (set! i (+ (load i) 1)))))
+        (let [(mut stop) 0]
+          (loop (if (>= (load stop) 80) (break)
+            (do (store! (p/index storage (load stop)) (cast u8 (load value)))
+                (compare (slice::new [u8] storage 96) 0)
+                (store! (p/index storage (load stop)) (cast u8 51))
+                (set! stop (+ (load stop) 1))))))
+        (set! value (+ (load value) 1)))))))
+
+(deftest vector-loads-never-require-readable-padding-and-preserve-root-resources
+  (let [(mut length) 0]
+    (loop (if (> (load length) 81) (break)
+      (let [buffer (malloc (load length)) (mut i) 0]
+        (loop (if (>= (load i) (load length)) (break)
+          (do (store! (p/index buffer (load i)) (cast u8 51)) (set! i (+ (load i) 1)))))
+        (let [source (slice::new [u8] buffer (load length))
+              nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+              prefix (digits source 0 1) tree (tree-digits source nodes 1 1)]
+          (assert (= (.ok prefix) (> (load length) 0))) (assert (= (.ok tree) (.ok prefix)))
+          (assert (= (.consumed prefix) (load length)))
+          (assert (= (.error (digits source 0 0)) runtime/DEPTH))
+          (assert (= (.error (tree-digits source nodes 0 1)) runtime/CAPACITY))
+          (assert (= (.error (digits source -1 1)) runtime/POSITION))
+          (assert (= (.error (digits source (+ (load length) 1) 1)) runtime/POSITION))
+          (if (.ok tree) (do (assert (= (.count tree) 1)) (assert (= (.end (p/index nodes 0)) (load length)))) 0))
+        (free buffer) (set! length (+ (load length) 1)))))))
+
+(generator/define-recognizer abandoned-run root
+  [(root (choice (seq (some (range 48 57)) (lit "?"))
+                 (seq (some (range 48 57)) (lit "!"))))])
+(generator/define-recognizer observed-run root
+  [(root (seq (ahead (seq (some (range 48 57)) (lit "?")))
+              (some (range 48 57))))])
+(deftest vector-runs-preserve-abandoned-branch-and-lookahead-diagnostics
+  (let [buffer (p/cast (ptr u8) (p/alloc-stack (array u8 66))) (mut i) 0]
+    (loop (if (>= (load i) 64) (break)
+      (do (store! (p/index buffer (load i)) (cast u8 49)) (set! i (+ (load i) 1)))))
+    (store! (p/index buffer 64) (cast u8 33)) (store! (p/index buffer 65) (cast u8 35))
+    (let [source (slice::new [u8] buffer 66) selected (abandoned-run source 0 1)
+          rejected (observed-run source 0 1)]
+      (assert (.ok selected)) (assert (= (.consumed selected) 65))
+      (assert (= (.offset selected) 64))
+      (assert (not (.ok rejected))) (assert (= (.error rejected) runtime/SYNTAX))
+      (assert (= (.consumed rejected) 0)) (assert (= (.offset rejected) 0)))
+    (store! (p/index buffer 64) (cast u8 63))
+    (let [accepted (observed-run (slice::new [u8] buffer 66) 0 1)]
+      (assert (.ok accepted)) (assert (= (.consumed accepted) 64)) (assert (= (.offset accepted) 64)))))

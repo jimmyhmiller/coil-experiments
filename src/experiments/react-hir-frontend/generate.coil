@@ -1,0 +1,157 @@
+;;; Parser generation as a BeforeExpand metaprogram.
+(module experiments.react-hir-frontend.generate)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.slice" :use [subslice])
+(import "coil.cc" :as cc)
+(import "coil.phase" :as phase)
+(import "experiments.react-hir-frontend.parser-generator" :as generator)
+(import "experiments.react-hir-frontend.tsx-grammar" :as tsx)
+(import "experiments.parser-generator.lexical-module" :as lexical)
+(import "experiments.parser-generator.bitmap-machine" :as bitmap)
+(import "experiments.parser-generator.bitmap-projection" :as projection)
+(import "experiments.react-hir-frontend.ast-output" :as ast-output)
+(import "experiments.react-hir-frontend.hir-output" :as hir-output)
+(import "experiments.react-hir-frontend.cursor-generator" :as cursor)
+
+
+
+
+
+
+
+
+(defn named? [(value Code) (name (slice u8))] (-> bool)
+  (and (p/code-sym? value) (= (p/code-sym value) name)))
+(defn form? [(value Code) (name (slice u8))] (-> bool)
+  (and (p/code-list? value) (> (len value) 0) (named? (get value 0) name)))
+
+(defn append-forms! [(out CodeBuilder) (form Code)] (-> i64)
+  (if (form? form "do")
+    (let [(mut index) 1]
+      (loop (if (>= (load index) (len form)) (break)
+        (do (append-forms! out (get form (load index))) (set! index (+ (load index) 1)))))
+      0)
+    (do (p/code-list-push! out form) 0)))
+
+(defn parser-source [(mode Code) (roles Code)] (-> Code)
+  (if (not (or (named? mode "ast") (named? mode "hir")))
+    (p/error "generate-parser expects ast or hir")
+    (let [productions (generator/frontend-productions)
+          backend (generator/bind-lexical-families `[~@roles (eager-generation true)] productions)
+          body (generator/compile-production-body backend productions)
+          concrete (if (named? mode "ast")
+            (ast-output/lower backend (ast-output/with-calling-convention body `(cc/Fast) 0))
+            (hir-output/lower backend body))]
+      (finish-actions concrete mode))))
+
+(defn lexical-source [(kind Code) (anchor Code)] (-> Code)
+  (lexical/compile-module (tsx/lexical-module kind) anchor))
+
+(defn prefix? [(text (slice u8)) (prefix (slice u8))] (-> bool)
+  (and (>= (len text) (len prefix)) (= (subslice text 0 (len prefix)) prefix)))
+(defn dependency! [(names (ptr (ArrayList (slice u8)))) (name (slice u8))] (-> i64)
+  (let [(mut found) false]
+    (for existing (load names) (if (= existing name) (set! found true) 0))
+    (if (not (load found)) (push! (mut names) name) 0)
+    0))
+(defn collect-dependencies! [(form Code) (names (ptr (ArrayList (slice u8))))] (-> i64)
+  (if (p/code-sym? form)
+    (let [text (p/code-sym form)]
+      (if (or (prefix? text "coil.") (prefix? text "experiments."))
+        (let [(mut at) (- (len text) 1)]
+          (loop (if (or (< (load at) 0) (= (get text (load at)) (cast u8 46))) (break)
+            (set! at (- (load at) 1))))
+          (if (> (load at) 0) (dependency! names (subslice text 0 (load at))) 0)) 0))
+    (if (or (p/code-list? form) (p/code-vector? form))
+      (do (for child form (collect-dependencies! child names)) 0) 0)))
+
+(defn generate-module-source [(forms Code)] (-> Code)
+  (let [out (p/code-list-new) (mut module) `false
+        (mut dependencies) (ArrayList::new [(slice u8)] (malloc-allocator))
+        (mut present) (ArrayList::new [(slice u8)] (malloc-allocator))]
+    (for form forms
+      (cond (form? form "module") (set! module (get form 1))
+            (form? form "import")
+              (if (= (p/code-str (get form 1)) "experiments.react-hir-frontend.generate") 0
+                (do (dependency! (mut present) (p/code-str (get form 1))) (append-forms! out form)))
+            (form? form "generate-parser") (append-forms! out (parser-source (get form 1) (get form 2)))
+            (form? form "generate-cursor") (append-forms! out (cursor/define-parser-cursor (get form 1)))
+            (form? form "generate-lexical") (append-forms! out (lexical-source (get form 1) (load module)))
+            (form? form "generate-scanner") (append-forms! out (bitmap/compile (tsx/lexical-machine) (get form 1)))
+            (form? form "generate-projection") (append-forms! out (projection/compile (tsx/scanner-projection) (get form 1)))
+            :else (append-forms! out form)))
+    (if (not (p/code-sym? (load module))) (p/error "generator input must declare a module")
+      (let [body (p/code-list-done out) imports (p/code-list-new)
+            own (p/code-sym (load module))]
+        (dependency! (mut dependencies) "coil.primitive")
+        (for form body (if (not (form? form "import")) (collect-dependencies! form (mut dependencies)) 0))
+        (for name (load dependencies)
+          (let [(mut found) (= name own)]
+            (for existing (load present) (if (= name existing) (set! found true) 0))
+            (if (not (load found))
+              (p/code-list-push! imports
+                (if (= name "coil.primitive") `(import ~name :as p) `(import ~name))) 0)))
+        `(do (module ~(load module)) ~@(p/code-list-done imports) ~@body)))))
+
+(defn generation-form? [(form Code)] (-> bool)
+  (or (form? form "generate-parser")
+      (or (form? form "generate-projection") (or (form? form "generate-scanner") (or (form? form "generate-cursor") (form? form "generate-lexical"))))))
+
+(defn generate-module [(record Code)] (-> Code)
+  (let [(mut needed) false]
+    (for form record (if (generation-form? form) (set! needed true) 0))
+    (if (load needed)
+      (let [source (generate-module-source `((module ~(get record 0)) ~@(remaining-forms record 1)))]
+        `(~(get record 0) ~@(remaining-forms source 2)))
+      record)))
+
+(defn generate-program [(modules Code)] (-> Code)
+  (let [out (p/code-list-new)]
+    (for record modules (p/code-list-push! out (generate-module record)))
+    `(do ~@(p/code-list-done out))))
+
+(transform generate-program :phase (phase/BeforeExpand))
+
+(defn remaining-forms [(forms Code) (start i64)] (-> Code)
+  (let [out (p/code-list-new) (mut index) start]
+    (loop (if (>= (load index) (len forms)) (break)
+      (do (p/code-list-push! out (get forms (load index)))
+          (set! index (+ (load index) 1)))))
+    (p/code-list-done out)))
+
+(defstruct Rewritten [(code Code) (changed bool)])
+
+(defn finish-actions-node [(code Code) (mode Code)] (-> Rewritten)
+  (cond
+    (and (p/code-list? code) (= (len code) 3)
+         (or (named? (get code 0) "emit-value-node") (named? (get code 0) "emit-statement-node")))
+      (let [statement? (named? (get code 0) "emit-statement-node")
+            roles (get code 1) arguments (get code 2)
+            result (if (named? mode "ast")
+              (if statement? (ast-output/emit-statement-node roles arguments) (ast-output/emit-value-node roles arguments))
+              (if statement? (hir-output/emit-statement-node roles arguments) (hir-output/emit-value-node roles arguments)))]
+        (Rewritten :code result :changed true))
+    (form? code "quote") (Rewritten :code code :changed false)
+    (or (p/code-list? code) (p/code-vector? code))
+      (let [(mut index) 0 (mut changed) false (mut first) `false]
+        (loop (if (or (>= (load index) (len code)) (load changed)) (break)
+          (let [child (finish-actions-node (get code (load index)) mode)]
+            (if (.changed child)
+              (do (set! first (.code child)) (set! changed true))
+              (set! index (+ (load index) 1))))))
+        (if (not (load changed)) (Rewritten :code code :changed false)
+          (let [out (p/code-list-new)]
+            (for previous (range 0 (load index)) (p/code-list-push! out (get code previous)))
+            (p/code-list-push! out (load first))
+            (set! index (+ (load index) 1))
+            (loop (if (>= (load index) (len code)) (break)
+              (let [child (finish-actions-node (get code (load index)) mode)]
+                (p/code-list-push! out (.code child))
+                (set! index (+ (load index) 1)))))
+            (Rewritten :code (p/code-list-like code (p/code-list-done out)) :changed true))))
+    :else (Rewritten :code code :changed false)))
+
+(defn finish-actions [(code Code) (mode Code)] (-> Code)
+  (.code (finish-actions-node code mode)))

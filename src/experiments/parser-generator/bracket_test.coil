@@ -1,0 +1,121 @@
+(module experiments.parser-generator.bracket-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+
+;; Constructors have output storage and an error slot, never source/cursor access.
+(defstruct Output [(depth i64) (trace u64) (entered i64) (closed i64)
+  (successful i64) (unsuccessful i64) (failures i64) (mode i64)
+  (error-at-close i64) (error (ptr i64))])
+(defstruct Context [(parent i64) (tag i64)])
+(defstruct Box [(number i64)])
+(defn mark! [(out (ptr Output)) (tag i64)] (-> i64)
+  (set! (.trace out) (+ (* (.trace out) (cast u64 10)) (cast u64 tag))) 0)
+(defn enter-context [(out (ptr Output)) (tag i64)] (-> Context)
+  (let [parent (.depth out)]
+    (mark! out tag) (set! (.depth out) (+ parent 1))
+    (set! (.entered out) (+ (.entered out) 1))
+    (if (= (.mode out) 1) (store! (.error out) 9) 0)
+    (Context :parent parent :tag tag)))
+(defn leave-context [(out (ptr Output)) (context Context) (completed bool)] (-> i64)
+  (assert (= (.depth out) (+ (.parent context) 1)))
+  (mark! out (+ (.tag context) 5))
+  (set! (.depth out) (.parent context)) (set! (.closed out) (+ (.closed out) 1))
+  (set! (.error-at-close out) (load (.error out)))
+  (if completed (set! (.successful out) (+ (.successful out) 1))
+    (set! (.unsuccessful out) (+ (.unsuccessful out) 1)))
+  (if (= (.mode out) 3) (store! (.error out) 11) 0) 0)
+(defn tick [(out (ptr Output)) (tag i64)] (-> i64)
+  (mark! out tag)
+  (if (and (= tag 3) (= (.mode out) 2)) (store! (.error out) 10) 0) 42)
+(defn make-box [(out (ptr Output)) (tag i64)] (-> Box)
+  (Box :number (tick out tag)))
+(defn fail! [(state (ptr cursor/Cursor)) (out (ptr Output))] (-> i64)
+  (set! (.failures out) (+ (.failures out) 1)) (cursor/fail! state) -1)
+
+;; Test-only construction lowering. All recognition remains generated steps.
+(defn lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+    (let [items (p/code-list-new) (mut index) 0]
+      (if (and (p/code-list? code) (> (len code) 0) (sequence/symbol? (get code 0) "output"))
+          (store! index 1) 0)
+      (loop (if (>= (load index) (len code)) (break)
+        (do (p/code-list-push! items (lower (get code (load index)))) (set! index (+ (load index) 1)))))
+      (let [result (p/code-list-done items)] (if (p/code-vector? code) `[~@result] result))) code))
+(defn define-rule [(name Code) (body Code) (boxed Code) (optional Code)] (-> Code)
+  (let [state (p/fresh-identifier "state") out (p/fresh-identifier "out")
+        is-box (sequence/symbol? boxed "true") observe (sequence/symbol? optional "true")]
+    (lower `(defn ~name [(~state (ptr cursor/Cursor)) (~out (ptr Output))] (-> i64)
+      ~(sequence/compile-sequence
+        `[(bind result (bracket scope completed (construct enter-context out 1) ~body
+            (construct leave-context out scope completed) fallback))
+          ~@(if observe `[] `[(require (field result ok)) (bind after (construct tick out 4))])
+          (finish ~(if is-box `(field (field result value) number) `(field result value)))]
+        `[(out ~out) (fallback ~(if is-box `(Box :number -7) `-7))] `[]
+        state `cursor/position `cursor/expect! `(= (.error ~state) cursor/OK) `(fail! ~state ~out))))))
+(define-rule normal [(expect 97) (bind value (construct tick out 3)) (finish value)] false false)
+(define-rule rejected [(require false) (finish 42)] false false)
+(define-rule observed [(require false) (finish 42)] false true)
+(define-rule boxed [(expect 97) (bind value (construct make-box out 3)) (finish value)] true false)
+(define-rule boxed-observed [(require false) (bind value (construct make-box out 3)) (finish value)] true true)
+(define-rule nested
+  [(bind inner (bracket inner-scope inner-completed (construct enter-context out 2)
+      [(expect 97) (bind value (construct tick out 3)) (finish value)]
+      (construct leave-context out inner-scope inner-completed) fallback))
+   (require (field inner ok)) (finish (field inner value))] false false)
+(define-rule nested-sequence-observed
+  [(bind ignored (sequence 42 [(require false) (finish 42)]))
+   (expect 97) (bind value (construct tick out 3)) (finish value)] false true)
+(define-rule nested-sequence-required
+  [(bind ignored (sequence 42 [(require false) (finish 42)]))
+   (expect 97) (bind value (construct tick out 3)) (finish value)] false false)
+(define-rule fold-sequence-observed
+  [(bind initial (capture false))
+   (fold-until done initial done
+     [(bind ignored (sequence false [(require false) (finish true)]))
+      (expect 97) (bind value (construct tick out 3)) (finish true)])
+   (finish 42)] false true)
+
+(defn check [(source (slice u8)) (variant i64) (mode i64) (initial-error i64)
+             (value i64) (error i64) (position i64) (trace u64)
+             (closed i64) (successful i64) (failures i64) (close-error i64)] (-> i64)
+  (let [state (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (store! state (cursor/Cursor :source source :position 0 :error initial-error :offset 0))
+    (store! out (zeroed Output)) (set! (.depth out) 3) (set! (.mode out) mode)
+    (set! (.error out) (field state error))
+    (assert (= (cond (= variant 0) (normal state out) (= variant 1) (rejected state out)
+                     (= variant 2) (observed state out) (= variant 3) (nested state out)
+                     (= variant 4) (boxed state out) (= variant 5) (boxed-observed state out)
+                     (= variant 6) (nested-sequence-observed state out)
+                     (= variant 7) (nested-sequence-required state out)
+                     :else (fold-sequence-observed state out)) value))
+    (assert (= (.error state) error)) (assert (= (.position state) position))
+    (assert (= (.depth out) 3)) (assert (= (.trace out) trace))
+    (assert (= (.entered out) closed)) (assert (= (.closed out) closed))
+    (assert (= (.successful out) successful)) (assert (= (.unsuccessful out) (- closed successful)))
+    (assert (= (.failures out) failures)) (assert (= (.error-at-close out) close-error))) 0)
+(deftest context-is-finalized-before-the-next-step
+  (check "a" 0 0 0 42 0 1 (cast u64 1364) 1 1 0 0))
+(deftest syntax-failure-finalizes-without-changing-the-input-error
+  (check "b" 0 0 0 -1 1 0 (cast u64 16) 1 0 1 1)
+  (check "" 0 0 0 -1 1 0 (cast u64 16) 1 0 1 1))
+(deftest predicate-failure-is-an-explicit-local-result
+  (check "a" 1 0 0 -1 1 0 (cast u64 16) 1 0 1 0)
+  (check "a" 2 0 0 -7 0 0 (cast u64 16) 1 0 0 0))
+(deftest enter-body-and-leave-resource-errors-all-finalize-once
+  (check "a" 0 1 0 -1 9 0 (cast u64 16) 1 0 1 9)
+  (check "a" 0 2 0 -1 10 1 (cast u64 136) 1 0 1 10)
+  (check "a" 0 3 0 -1 11 1 (cast u64 136) 1 1 1 0))
+(deftest nested-contexts-finalize-in-reverse-order
+  (check "a" 3 0 0 42 0 1 (cast u64 123764) 2 2 0 0))
+(deftest nested-failure-finalizes-every-open-context
+  (check "b" 3 0 0 -1 1 0 (cast u64 1276) 2 0 1 1))
+(deftest body-values-and-fallbacks-can-be-opaque-typed-attributes
+  (check "a" 4 0 0 42 0 1 (cast u64 1364) 1 1 0 0)
+  (check "a" 5 0 0 -7 0 0 (cast u64 16) 1 0 0 0))
+(deftest existing-errors-do-not-enter-or-finalize-a-new-context
+  (check "a" 0 0 19 -1 19 0 (cast u64 0) 0 0 1 0))
+(deftest local-failure-in-a-produced-sequence-stops-input-actions-and-folds
+  (check "a" 6 0 0 -7 0 0 (cast u64 16) 1 0 0 0)
+  (check "a" 7 0 0 -1 1 0 (cast u64 16) 1 0 1 0)
+  (check "a" 8 0 0 -7 0 0 (cast u64 16) 1 0 0 0))

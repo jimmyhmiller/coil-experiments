@@ -1,0 +1,1490 @@
+(module experiments.parser-generator.value-sequence)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence-runtime" :use * :reexport)
+(import "experiments.parser-generator.runtime" :as runtime)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+
+
+
+;; A scoped sequence can fail a local predicate without setting a cursor
+;; error. Its caller explicitly decides whether that outcome is committed.
+
+
+
+;; Deterministic attributed production sequences. Recognition has only byte
+;; terminals and declared rule references. Construction is emitted as output
+;; markers; there is no arbitrary-Code/condition/callback step in the grammar.
+;; The reference table is a compilation/linking boundary, not a runtime vtable.
+(defn* symbol? [(code Code) (text (slice u8))] (-> bool)
+  (and (p/code-sym? code) (= (p/code-sym code) text)))
+
+(defn* error [(at Code) (message (slice u8))] (-> Code)
+  (p/report at message)
+  `(do))
+
+(defn* lookup [(table Code) (name Code)] (-> Code)
+  (let* [(mut index) 0
+        (mut found) `(missing)]
+    (loop (if (>= (load index) (len table))
+              (break)
+              (let* [entry (get table (load index))]
+                (if (= (p/code-sym (get entry 0)) (p/code-sym name))
+                    (do (store! found entry) (break))
+                    0)
+                (set! index (+ (load index) 1)))))
+    (load found)))
+
+(defn* present? [(entry Code)] (-> bool)
+  (> (len entry) 1))
+
+(defn* scalar-operator [(name Code)] (-> Code)
+  (cond (symbol? name "token-kind") `experiments.parser-generator.tokenizer-runtime.token-kind
+        (symbol? name "token-start") `experiments.parser-generator.tokenizer-runtime.token-start
+        (symbol? name "token-end") `experiments.parser-generator.tokenizer-runtime.token-end
+        (symbol? name "token-flags") `experiments.parser-generator.tokenizer-runtime.token-flags
+        (symbol? name "add") `+
+        (symbol? name "bit-or") `p/ior
+        (symbol? name "bit-and") `p/iand
+        (or (symbol? name "=")
+            (symbol? name "!=")
+            (symbol? name "<")
+            (symbol? name "<=")
+            (symbol? name ">")
+            (symbol? name ">=")
+            (symbol? name "and")
+            (symbol? name "or")
+            (symbol? name "not")
+            (symbol? name "if"))
+          name
+        :else `(unknown)))
+
+(defn* scalar-arity [(op Code)] (-> i64)
+  (cond (or (symbol? op "not") (symbol? op "token-kind")
+            (symbol? op "token-start") (symbol? op "token-end")
+            (symbol? op "token-flags")) 2
+        (symbol? op "if") 4
+        :else 3))
+
+(defn* scalar-value [(expression Code)
+                    (bindings Code)
+                    (cursor Code)
+                    (position Code)] (-> Code)
+  (let* [op
+          (if (and (p/code-list? expression) (> (len expression) 0))
+              (scalar-operator (get expression 0))
+              `(unknown))]
+    (if (not (p/code-sym? op))
+        (error expression
+               "production arguments must be captures, literals or (position)")
+        (let* [arity (scalar-arity (get expression 0))]
+          (if (!= (len expression) arity)
+              (error expression
+                     "scalar grammar operator argument count mismatch")
+              (let* [args (p/code-list-new)
+                    (mut index) 1]
+                (loop (if (>= (load index) (len expression))
+                          (break)
+                          (do
+                            (p/code-list-push! args
+                                               (value (get expression
+                                                           (load index))
+                                                      bindings
+                                                      cursor
+                                                      position))
+                            (set! index (+ (load index) 1)))))
+                `(~op ~@(p/code-list-done args))))))))
+
+(defn* value [(expression Code) (bindings Code) (cursor Code) (position Code)]
+  (-> Code)
+  (cond (or (p/code-int? expression) (p/code-string? expression)) expression
+        (and (p/code-list? expression) (> (len expression) 0)
+             (symbol? (get expression 0) "field"))
+          (if (and (= (len expression) 3) (p/code-sym? (get expression 2)))
+              `(~(p/code-symbol (p/code-str "." (p/code-sym (get expression 2))))
+                ~(value (get expression 1) bindings cursor position))
+              (error expression "field expects a captured value and a literal field name"))
+        (or (symbol? expression "true") (symbol? expression "false")) expression
+        (p/code-sym? expression)
+          (let* [entry (lookup bindings expression)]
+            (if (present? entry)
+                (get entry 1)
+                (error expression "unknown production capture")))
+        (and (p/code-list? expression)
+             (= (len expression) 1)
+             (symbol? (get expression 0) "position"))
+          `(~position ~cursor)
+        :else (scalar-value expression bindings cursor position)))
+
+(defn* arguments [(form Code)
+                 (from i64)
+                 (bindings Code)
+                 (cursor Code)
+                 (position Code)] (-> Code)
+  (let* [args (p/code-list-new)
+        (mut index) from]
+    (loop (if (>= (load index) (len form))
+              (break)
+              (do
+                (p/code-list-push! args
+                                   (value (get form (load index))
+                                          bindings
+                                          cursor
+                                          position))
+                (set! index (+ (load index) 1)))))
+    (p/code-list-done args)))
+
+(defn* valid-byte? [(byte Code)] (-> bool)
+  (and (p/code-int? byte) (>= (p/code-int byte) 0) (<= (p/code-int byte) 255)))
+
+(defn* prefix-test [(bytes Code) (cursor Code) (operations CursorOperations)]
+  (-> Code)
+  (let* [peek (.peek operations)]
+    (if (not (p/code-sym? peek))
+        (error bytes "production lookahead operation not supplied")
+        (if (not (and (p/code-vector? bytes) (> (len bytes) 0)))
+            (error bytes "lookahead requires a nonempty byte vector")
+            (let* [checks (p/code-list-new)
+                  (mut index) 0
+                  (mut valid) true]
+              (loop (if (or (>= (load index) (len bytes)) (not (load valid)))
+                        (break)
+                        (do
+                          (if (valid-byte? (get bytes (load index)))
+                              (p/code-list-push! checks
+                                                 `(~peek ~cursor
+                                                     ~(load index)
+                                                     (cast u8
+                                                           ~(get bytes
+                                                                 (load index)))))
+                              (do
+                                (error bytes "lookahead byte must be in [0,255]")
+                                (store! valid false)))
+                          (set! index (+ (load index) 1)))))
+              (if (load valid) `(and true ~@(p/code-list-done checks)) `(do)))))))
+
+;; A terminal supplied as a grammar attribute is still a byte, never a native
+;; predicate. Reject invalid runtime values before conversion so they cannot
+;; truncate into a match or silently select a successful fallback branch.
+(defn* byte-test [(form Code) (bindings Code) (cursor Code) (position Code)
+                 (operations CursorOperations)] (-> Code)
+  (let* [byte (p/fresh-identifier "lookahead-byte")]
+    `(let* [~byte (cast i64 ~(value (get form 1) bindings cursor position))]
+       (if (or (< ~byte 0) (> ~byte 255))
+           (do (~(.report operations) ~cursor
+                  (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.ARGUMENT) (cast i64 (~position ~cursor)))
+               false)
+           (~(.peek operations) ~cursor 0 (cast u8 ~byte))))))
+
+;; A bounded, nonconsuming call to a named generated PEG recognizer. Resource
+;; failures report 100 + the PEG error code; they cannot become a false predicate.
+(defn* span-arity? [(form Code)] (-> bool)
+  (or (= (len form) (if (or (symbol? (get form 0) "prefix-match") (symbol? (get form 0) "probe-lexeme")) 4 5))
+      (and (symbol? (get form 0) "require-prefix-end") (= (len form) 6))))
+
+(defn* span-producer [(form Code)
+                     (bindings Code)
+                     (references Code)
+                     (cursor Code)
+                     (position Code)
+                     (operations CursorOperations)
+                     (exact bool)
+                     (syntax-code Code)] (-> Code)
+  (if (not (and (span-arity? form)
+                (p/code-sym? (get form 1))))
+      (error form "source match expects rule and bounded arguments")
+      (if (not (and (p/code-sym? (.source operations))
+                    (p/code-sym? (.report operations))))
+          (error form
+                 (if (symbol? (get form 0) "require-lexeme")
+              "require-lexeme requires source and error-report cursor operations"
+              "span-match requires source and error-report cursor operations"))
+          (let* [entry (lookup references (get form 1))]
+            (if (not (present? entry))
+                (error form "undefined production reference")
+                (if (!= (p/code-int (get entry 2)) 3)
+                    (error form
+                           (if (symbol? (get form 0) "require-lexeme")
+                             "require-lexeme reference must declare three arguments"
+                             "span-match reference must declare three arguments"))
+                    (let* [source (p/fresh-identifier "span-source")
+                          start (p/fresh-identifier "span-start")
+                          end (p/fresh-identifier "span-end")
+                          result (p/fresh-identifier "span-result")
+                          code (p/fresh-identifier "syntax-code")
+                          lexical (or (symbol? (get form 0) "require-lexeme")
+                                      (symbol? (get form 0) "probe-lexeme"))
+                          optional-lexical (symbol? (get form 0) "probe-lexeme")
+                          required (or (symbol? (get form 0) "require-prefix")
+                                       (symbol? (get form 0) "require-prefix-end")
+                                       (symbol? (get form 0) "require-lexeme"))
+                          return-end (symbol? (get form 0) "require-prefix-end")
+                          failed (if optional-lexical `(zeroed experiments.parser-generator.tokenizer-runtime.TokenProbe)
+                                   (if lexical `(zeroed experiments.parser-generator.tokenizer-runtime.Token)
+                                     (if return-end start `false)))]
+                      `(let* [~source (~(.source operations) ~cursor)
+                             ~start
+                               (cast i64
+                                     ~(value (get form 2)
+                                             bindings
+                                             cursor
+                                             position))
+                             ~end
+                               (cast i64
+                                     ~(if exact
+                                          (value (get form 3)
+                                                 bindings
+                                                 cursor
+                                                 position)
+                                          `(len ~source)))
+                             ~code (cast i64 ~syntax-code)]
+                         (if ~(if required `(<= ~code 0) `false)
+                             (do
+                               (~(.report operations) ~cursor
+                                  (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.ARGUMENT)
+                                  ~start)
+                               ~failed)
+                         (if (or (< ~start 0)
+                                 (< ~end ~start)
+                                 (> ~end (len ~source)))
+                             (do
+                               (~(.report operations) ~cursor
+                                  (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.POSITION)
+                                  ~start)
+                               ~failed)
+                             (let* [~result
+                                     (~(get entry 1) (slice::new [u8]
+                                                                 (data ~source)
+                                                                 ~end)
+                                        ~start
+                                        ~(value (get form (if exact 4 3))
+                                                bindings
+                                                cursor
+                                                position))]
+                               (cond (and (.ok ~result)
+                                          (= (.error ~result) experiments.parser-generator.runtime.OK))
+                                       ~(if lexical
+                                            `(cond (.eof ~result)
+                                                     ~(if required
+                                                        `(do (~(.report operations) ~cursor ~code (.start ~result))
+                                                             ~failed)
+                                                        failed)
+                                                   (or (< (.start ~result) ~start)
+                                                       (<= (.end ~result) (.start ~result))
+                                                       (> (.end ~result) ~end))
+                                                     (do (~(.report operations) ~cursor
+                                                            (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.POSITION) ~start)
+                                                         ~failed)
+                                                   :else ~(let* [token `(experiments.parser-generator.tokenizer-runtime.Token :kind (.kind ~result)
+                                                           :start (.start ~result) :end (.end ~result)
+                                                           :flags (.flags ~result))]
+                                                            (if optional-lexical
+                                                              `(experiments.parser-generator.tokenizer-runtime.TokenProbe :matched true :token ~token)
+                                                              token)))
+                                            (if exact
+                                                `(= (.consumed ~result) ~end)
+                                                (if return-end `(.consumed ~result) `true)))
+                                     (and (not (.ok ~result))
+                                          (= (.error ~result) experiments.parser-generator.runtime.SYNTAX))
+                                       ~(if (and (p/code-int? syntax-code)
+                                                 (= (p/code-int syntax-code) 0))
+                                            failed
+                                            `(do
+                                               (~(.report operations) ~cursor
+                                                  ~code
+                                                  (cast i64 ~(if (= (len form) 6) (value (get form 5) bindings cursor position) `(.offset ~result))))
+                                               ~failed))
+                                     :else
+                                       (do
+                                         (~(.report operations) ~cursor
+                                            (+ ~MATCH-RESOURCE-BASE
+                                               (.error ~result))
+                                            (.offset ~result))
+                                         ~failed)))))))))))))
+
+;; ENTER/LEAVE are constructor-only. The completion capture is visible only
+;; to LEAVE, which runs once even if ENTER or BODY reports a resource error.
+(defn* compile-bracket [(form Code) (bindings Code) (references Code)
+                       (cursor Code) (position Code) (operations CursorOperations)
+                       (expect Code) (healthy Code)] (-> Code)
+  (let* [context (p/fresh-identifier "bracket-context")
+        failed (p/fresh-identifier "bracket-failed") result (p/fresh-identifier "bracket-value")
+        completed (p/fresh-identifier "bracket-completed")
+        scope `[~@bindings (~(get form 1) ~context)]
+        final-scope `[~@scope (~(get form 2) ~completed)]
+        fallback (value (get form 6) bindings cursor position)
+        local-failure `(do (store! ~failed true) ~fallback)
+        ; A failure in a nested producer may return a typed fallback without
+        ; setting the cursor's error. Stop every later body step immediately;
+        ; LEAVE still executes independently before the caller observes .ok.
+        local-healthy `(and ~healthy (not (load ~failed)))]
+    `(let* [~context ~(producer (get form 3) bindings references cursor position operations expect healthy fallback)
+            (mut ~failed) false
+            ~result (if ~healthy
+              ~(compile-steps (get form 4) 0 scope references cursor position expect operations local-healthy local-failure)
+              ~local-failure)
+            ~completed (and ~healthy (not (load ~failed)))]
+        ~(producer (get form 5) final-scope references cursor position operations expect `true fallback)
+        (experiments.parser-generator.value-sequence-runtime.bracket-result ~result (and ~completed ~healthy)))))
+
+;; A declarative backreference compares bounded immutable source spans.
+;; It never advances the cursor or delegates recognition to an output action.
+(defn* span-equal-producer [(form Code) (bindings Code) (cursor Code)
+                            (position Code) (operations CursorOperations)] (-> Code)
+  (let [source (p/fresh-identifier "equal-source")
+        first-start (p/fresh-identifier "first-start") first-end (p/fresh-identifier "first-end")
+        second-start (p/fresh-identifier "second-start") second-end (p/fresh-identifier "second-end")
+        index (p/fresh-identifier "equal-index") matched (p/fresh-identifier "equal-matched")]
+    `(let [~source (~(.source operations) ~cursor)
+           ~first-start (cast i64 ~(value (get form 1) bindings cursor position))
+           ~first-end (cast i64 ~(value (get form 2) bindings cursor position))
+           ~second-start (cast i64 ~(value (get form 3) bindings cursor position))
+           ~second-end (cast i64 ~(value (get form 4) bindings cursor position))]
+       (cond (or (< ~first-start 0) (< ~second-start 0)
+                 (< ~first-end ~first-start) (< ~second-end ~second-start)
+                 (> ~first-end (len ~source)) (> ~second-end (len ~source)))
+               (do (~(.report operations) ~cursor
+                      (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.POSITION) ~first-start)
+                   false)
+             (!= (- ~first-end ~first-start) (- ~second-end ~second-start)) false
+             :else
+               (let [(mut ~index) 0 (mut ~matched) true]
+                 (loop (if (>= (load ~index) (- ~first-end ~first-start)) (break)
+                   (if (!= (get ~source (+ ~first-start (load ~index)))
+                           (get ~source (+ ~second-start (load ~index))))
+                     (do (set! ~matched false) (break))
+                     (set! ~index (+ (load ~index) 1)))))
+                 (load ~matched))))))
+
+;; Absolute source observations validate bounds before reading and never commit.
+(defn* source-byte-producer [(form Code) (bindings Code) (cursor Code) (position Code)
+                             (operations CursorOperations)] (-> Code)
+  (let [source (p/fresh-identifier "observed-source") offset (p/fresh-identifier "observed-offset")]
+    `(let [~source (~(.source operations) ~cursor)
+           ~offset (cast i64 ~(value (get form 1) bindings cursor position))]
+       (if (or (< ~offset 0) (>= ~offset (len ~source)))
+         (do (~(.report operations) ~cursor
+                (+ ~MATCH-RESOURCE-BASE experiments.parser-generator.runtime.POSITION) ~offset) -1)
+         (cast i64 (get ~source ~offset))))))
+
+(defn* producer [(form Code)
+                (bindings Code)
+                (references Code)
+                (cursor Code)
+                (position Code)
+                (operations CursorOperations) (expect Code)
+                (healthy Code) (failure Code)] (-> Code)
+  (if (not (and (p/code-list? form)
+                (>= (len form) 2)
+                (p/code-sym? (get form 0))))
+      (error form
+             "production binding expects (call RULE ...) or (construct ACTION ...)")
+      (cond (symbol? (get form 0) "source-byte")
+              (source-byte-producer form bindings cursor position operations)
+            (symbol? (get form 0) "bracket")
+              (compile-bracket form bindings references cursor position operations expect healthy)
+            (symbol? (get form 0) "sequence")
+              (if (and (= (len form) 3) (p/code-vector? (get form 2)))
+                  (compile-steps (get form 2) 0 bindings references cursor position
+                    expect operations healthy
+                    `(do ~failure ~(value (get form 1) bindings cursor position)))
+                  (error form "sequence expects a failure value and a step vector"))
+            (symbol? (get form 0) "capture")
+              (if (= (len form) 2)
+                  (value (get form 1) bindings cursor position)
+                  (error form "capture expects one value"))
+            (or (symbol? (get form 0) "span-match")
+                (symbol? (get form 0) "prefix-match")
+                (symbol? (get form 0) "probe-lexeme")
+                (symbol? (get form 0) "require-prefix")
+                (symbol? (get form 0) "require-prefix-end")
+                (symbol? (get form 0) "require-lexeme"))
+              (span-producer form
+                             bindings
+                             references
+                             cursor
+                             position
+                             operations
+                             (symbol? (get form 0) "span-match")
+                             (if (or (symbol? (get form 0) "require-prefix")
+                                     (symbol? (get form 0) "require-prefix-end")
+                (symbol? (get form 0) "require-lexeme"))
+                                 (value (get form 4) bindings cursor position)
+                                 `0))
+            (symbol? (get form 0) "ahead")
+              (if (= (len form) 2)
+                  (prefix-test (get form 1) cursor operations)
+                  (error form "ahead expects one byte vector"))
+            (symbol? (get form 0) "ahead-byte")
+              (byte-test form bindings cursor position operations)
+            (symbol? (get form 0) "span-equal")
+              (span-equal-producer form bindings cursor position operations)
+            (symbol? (get form 0) "choose-if")
+              (if (= (len form) 4)
+                  `(if ~(value (get form 1) bindings cursor position)
+                       ~(producer (get form 2)
+                                  bindings
+                                  references
+                                  cursor
+                                  position
+                                  operations expect healthy failure)
+                       ~(producer (get form 3)
+                                  bindings
+                                  references
+                                  cursor
+                                  position
+                                  operations expect healthy failure))
+                  (error form
+                         "choose-if requires condition and two producers"))
+            (symbol? (get form 0) "choose")
+              (if (= (len form) 4)
+                  `(if ~(prefix-test (get form 1) cursor operations)
+                       ~(producer (get form 2)
+                                  bindings
+                                  references
+                                  cursor
+                                  position
+                                  operations expect healthy failure)
+                       ~(producer (get form 3)
+                                  bindings
+                                  references
+                                  cursor
+                                  position
+                                  operations expect healthy failure))
+                  (error form "choose requires bytes and two producers"))
+            (not (p/code-sym? (get form 1)))
+              (error form "production rule/action name must be a symbol")
+            (symbol? (get form 0) "construct")
+              `(output ~(get form 1)
+                       ~@(arguments form 2 bindings cursor position))
+            (symbol? (get form 0) "call")
+              (let* [entry (lookup references (get form 1))]
+                (if (not (present? entry))
+                    (error form "undefined production reference")
+                    (if (!= (- (len form) 2) (p/code-int (get entry 2)))
+                        (error form
+                               "production reference argument count mismatch")
+                        `(~(get entry 1) ~cursor
+                            ~@(arguments form 2 bindings cursor position)))))
+            :else (error form "unknown production value operator"))))
+
+(defn* effect-body? [(body Code)] (-> bool)
+  (and (p/code-vector? body)
+       (> (len body) 0)
+       (let* [last (get body (- (len body) 1))]
+         (and (p/code-list? last)
+              (= (len last) 2)
+              (symbol? (get last 0) "finish")
+              (p/code-int? (get last 1))
+              (= (p/code-int (get last 1)) 0)))))
+
+;; Shared committed loop lowering for effect-only and attributed folds.
+(defn* separated-policy? [(separator Code) (close Code) (trailing Code)]
+  (-> bool)
+  (and (valid-byte? separator)
+       (valid-byte? close)
+       (or (symbol? trailing "true") (symbol? trailing "false"))))
+
+(defn* emit-separated-loop [(separator Code)
+                           (close Code)
+                           (trailing Code)
+                           (body Code)
+                           (cursor Code)
+                           (expect Code)
+                           (operations CursorOperations)
+                           (healthy Code)
+                           (failure Code)] (-> Code)
+  (let* [at-close (prefix-test `[~close] cursor operations)
+        at-separator (prefix-test `[~separator] cursor operations)]
+    `(if ~at-close
+         0
+         (loop (if (not ~healthy)
+                   (break)
+                   (do
+                     ~body
+                     (if (not ~healthy)
+                         (break)
+                         (if ~at-separator
+                             (if (~expect ~cursor (cast u8 ~separator))
+                                 (if (and ~trailing ~at-close) (break) 0)
+                                 (do ~failure (break)))
+                             (break)))))))))
+
+(defn* compile-separated [(step Code)
+                         (rest Code)
+                         (bindings Code)
+                         (references Code)
+                         (cursor Code)
+                         (position Code)
+                         (expect Code)
+                         (operations CursorOperations)
+                         (healthy Code)
+                         (failure Code)] (-> Code)
+  (if (not (and (= (len step) 5)
+                (separated-policy? (get step 1) (get step 2) (get step 3))))
+      (error step
+             "each-separated expects separator, closer, trailing boolean and body")
+      (if (not (effect-body? (get step 4)))
+          (error step
+                 "separated body must be a sequence ending with (finish 0)")
+          (let* [body
+                  (compile-steps (get step 4)
+                                 0
+                                 bindings
+                                 references
+                                 cursor
+                                 position
+                                 expect
+                                 operations
+                                 healthy
+                                 `(do ~failure 0))]
+            `(do
+               ~(emit-separated-loop (get step 1)
+                                     (get step 2)
+                                     (get step 3)
+                                     body
+                                     cursor
+                                     expect
+                                     operations
+                                     healthy
+                                     failure)
+               (if ~healthy ~rest ~failure))))))
+
+;; Committed repetition over an input capability, independent of byte spelling,
+;; token representation and output construction. A child must advance the
+;; ordered source position; otherwise fail instead of looping forever.
+(defn* compile-repetition [(step Code) (rest Code) (bindings Code)
+                         (references Code) (cursor Code) (position Code)
+                         (expect Code) (operations CursorOperations)
+                         (healthy Code) (failure Code)] (-> Code)
+  (let* [end-only (symbol? (get step 0) "each-until-end")
+        stop (cond end-only `false
+                   (symbol? (get step 0) "each-until")
+                     (prefix-test (get step 1) cursor operations)
+                   :else (producer (get step 1) bindings references cursor position operations expect healthy failure))
+        before (p/fresh-identifier "repeat-position")
+        ended (p/fresh-identifier "repeat-ended")
+        stopped (p/fresh-identifier "repeat-stopped")
+        stalled (p/fresh-identifier "repeat-stalled")
+        body (compile-steps (get step (if end-only 1 2)) 0 bindings references cursor position
+                            expect operations healthy `(do ~failure 0))]
+    `(let* [(mut ~stalled) false]
+       (loop
+         (if (not ~healthy) (break)
+           (let* [~ended (~(.eof operations) ~cursor)]
+             (if (or (not ~healthy) ~ended) (break)
+               (let* [~stopped ~stop]
+                 (if (or (not ~healthy) ~stopped) (break)
+                   (let* [~before (~position ~cursor)]
+                     ~body
+                     (if (not ~healthy) (break)
+                       (if (<= (~position ~cursor) ~before)
+                           (do (store! ~stalled true) (break)) 0)))))))))
+       (if (and ~healthy (not (load ~stalled))) ~rest ~failure))))
+
+(defn* compile-fold [(steps Code)
+                    (index i64)
+                    (bindings Code)
+                    (references Code)
+                    (cursor Code)
+                    (position Code)
+                    (expect Code)
+                    (operations CursorOperations)
+                    (healthy Code)
+                    (failure Code)] (-> Code)
+  (let* [step (get steps index)]
+    (if (not (and (= (len step) 7)
+                  (p/code-sym? (get step 1))
+                  (separated-policy? (get step 3)
+                                     (get step 4)
+                                     (get step 5))
+                  (p/code-vector? (get step 6))
+                  (> (len (get step 6)) 0)))
+        (error step
+               "fold-separated expects capture, initial value, separator, closer, trailing boolean and body")
+        (if (present? (lookup bindings (get step 1)))
+            (error step "duplicate production capture")
+            (let* [accumulator (p/fresh-identifier "fold-value")
+                  next (p/fresh-identifier "fold-next")
+                  environment `[~@bindings (~(get step 1) (load ~accumulator))]
+                  initial (value (get step 2) bindings cursor position)
+                  body
+                    (compile-steps (get step 6)
+                                   0
+                                   environment
+                                   references
+                                   cursor
+                                   position
+                                   expect
+                                   operations
+                                   healthy
+                                   `(do ~failure (load ~accumulator)))
+                  update
+                    `(let* [~next ~body]
+                       (if ~healthy (store! ~accumulator ~next) 0)
+                       0)
+                  rest
+                    (compile-steps steps
+                                   (+ index 1)
+                                   environment
+                                   references
+                                   cursor
+                                   position
+                                   expect
+                                   operations
+                                   healthy
+                                   failure)]
+              `(let* [(mut ~accumulator) ~initial]
+                 ~(emit-separated-loop (get step 3)
+                                       (get step 4)
+                                       (get step 5)
+                                       update
+                                       cursor
+                                       expect
+                                       operations
+                                       healthy
+                                       failure)
+                 (if ~healthy ~rest ~failure)))))))
+
+;; A typed accumulator with a pure scalar stop condition. The body owns all
+;; recognition and must make strict forward progress on every successful turn.
+;; Unlike delimiter loops, EOF is not an implicit successful stop.
+(defn* compile-until-fold [(steps Code) (index i64) (bindings Code)
+                          (references Code) (cursor Code) (position Code)
+                          (expect Code) (operations CursorOperations)
+                          (healthy Code) (failure Code)] (-> Code)
+  (let* [step (get steps index)
+        accumulator (p/fresh-identifier "fold-value")
+        next (p/fresh-identifier "fold-next")
+        before (p/fresh-identifier "fold-position")
+        stalled (p/fresh-identifier "fold-stalled")
+        environment `[~@bindings (~(get step 1) (load ~accumulator))]
+        initial (value (get step 2) bindings cursor position)
+        stop (value (get step 3) environment cursor position)
+        body (compile-steps (get step 4) 0 environment references cursor
+                 position expect operations healthy `(do ~failure (load ~accumulator)))
+        rest (compile-steps steps (+ index 1) environment references cursor
+                 position expect operations healthy failure)]
+    `(let* [(mut ~accumulator) ~initial (mut ~stalled) false]
+       (loop
+         (if (not ~healthy) (break)
+           (if ~stop (break)
+             (let* [~before (~position ~cursor) ~next ~body]
+               (if (not ~healthy) (break)
+                 (if (<= (~position ~cursor) ~before)
+                     (do (store! ~stalled true) (break))
+                     (store! ~accumulator ~next)))))))
+       (if (and ~healthy (not (load ~stalled))) ~rest ~failure))))
+
+;; Observe once per turn, exposing only nonconsuming captures to the body.
+;; A false predicate stops before the body; an executed body must advance.
+(defn* compile-fold-observation [(observations Code) (index i64) (body Code)
+                                (bindings Code) (references Code) (cursor Code)
+                                (position Code) (expect Code) (operations CursorOperations)
+                                (healthy Code) (failure Code) (accumulator Code) (stalled Code)] (-> Code)
+  (let* [step (get observations index)]
+    (if (symbol? (get step 0) "finish")
+      (let* [before (p/fresh-identifier "fold-position") next (p/fresh-identifier "fold-next")
+             compiled (compile-steps body 0 bindings references cursor position expect operations healthy
+               `(do ~failure (load ~accumulator)))]
+        `(if (and ~healthy ~(value (get step 1) bindings cursor position))
+           (let* [~before (~position ~cursor) ~next ~compiled]
+             (if (not ~healthy) (break)
+               (if (<= (~position ~cursor) ~before)
+                 (do (store! ~stalled true) (break))
+                 (store! ~accumulator ~next)))) (break)))
+      (let* [local (p/fresh-identifier "fold-observation")
+             produced (producer (get step 2) bindings references cursor position operations expect healthy failure)]
+        `(if ~healthy
+           (let* [~local ~produced]
+             ~(compile-fold-observation observations (+ index 1) body
+               `[~@bindings (~(get step 1) ~local)] references cursor position expect operations
+               healthy failure accumulator stalled)) (break))))))
+(defn* compile-observed-fold [(steps Code) (index i64) (bindings Code)
+                             (references Code) (cursor Code) (position Code) (expect Code)
+                             (operations CursorOperations) (healthy Code) (failure Code)] (-> Code)
+  (let* [step (get steps index) accumulator (p/fresh-identifier "fold-value")
+         stalled (p/fresh-identifier "fold-stalled")
+         environment `[~@bindings (~(get step 1) (load ~accumulator))]
+         initial (value (get step 2) bindings cursor position)
+         observed (compile-fold-observation (get step 3) 0 (get step 4) environment
+           references cursor position expect operations healthy failure accumulator stalled)
+         rest (compile-steps steps (+ index 1) environment references cursor position expect operations healthy failure)]
+    `(let* [(mut ~accumulator) ~initial (mut ~stalled) false]
+       (loop ~observed)
+       (if (and ~healthy (not (load ~stalled))) ~rest ~failure))))
+
+;; Read-only input views can advance a separate frontier without committing the
+;; parser cursor. The frontier is strictly increasing and bounded by the input;
+;; a stalled/out-of-bounds projection or a consuming child fails the fold.
+(defn* compile-lookahead-fold [(steps Code) (index i64) (bindings Code)
+                              (references Code) (cursor Code) (position Code) (expect Code)
+                              (operations CursorOperations) (healthy Code) (failure Code)] (-> Code)
+  (let* [step (get steps index) accumulator (p/fresh-identifier "view-value")
+         stalled (p/fresh-identifier "view-stalled") limit (p/fresh-identifier "view-limit")
+         before (p/fresh-identifier "view-before") original (p/fresh-identifier "view-cursor")
+         next (p/fresh-identifier "view-next")
+         environment `[~@bindings (~(get step 1) (load ~accumulator))]
+         initial (value (get step 2) bindings cursor position)
+         frontier (value (get step 3) environment cursor position)
+         stop (value (get step 4) environment cursor position)
+         body (compile-steps (get step 5) 0 environment references cursor position expect operations healthy
+                  `(do ~failure (load ~accumulator)))
+         rest (compile-steps steps (+ index 1) environment references cursor position expect operations healthy failure)]
+    `(let* [(mut ~accumulator) ~initial (mut ~stalled) false
+            ~limit (len (~(.source operations) ~cursor))]
+       (loop
+         (if (not ~healthy) (break)
+           (let* [~before ~frontier]
+             (cond (or (< ~before 0) (> ~before ~limit))
+                     (do (store! ~stalled true) (break))
+                   ~stop (break)
+                   :else
+                     (let* [~original (~position ~cursor) ~next ~body]
+                       (if (not ~healthy) (break)
+                         (do (store! ~accumulator ~next)
+                             (if (or (!= (~position ~cursor) ~original)
+                                     (<= ~frontier ~before) (> ~frontier ~limit))
+                               (do (store! ~stalled true) (break)) 0))))))))
+       (if (and ~healthy (not (load ~stalled))) ~rest ~failure))))
+
+(defn* compile-steps [(steps Code)
+                     (index i64)
+                     (bindings Code)
+                     (references Code)
+                     (cursor Code)
+                     (position Code)
+                     (expect Code)
+                     (operations CursorOperations)
+                     (healthy Code)
+                     (failure Code)] (-> Code)
+  (if (>= index (len steps))
+      (error steps "production sequence must end with (finish VALUE)")
+      (let* [step (get steps index)]
+        (if (not (and (p/code-list? step) (> (len step) 0)))
+            (error step "production step must be an operator list")
+            (cond (symbol? (get step 0) "require")
+                    (if (= (len step) 2)
+                        `(if (and ~healthy
+                                  ~(value (get step 1)
+                                          bindings
+                                          cursor
+                                          position))
+                             ~(compile-steps steps
+                                             (+ index 1)
+                                             bindings
+                                             references
+                                             cursor
+                                             position
+                                             expect
+                                             operations
+                                             healthy
+                                             failure)
+                             ~failure)
+                        (error step
+                               "require expects one scalar predicate"))
+                  (symbol? (get step 0) "consume-span")
+                    (let* [end (p/fresh-identifier "span-end")]
+                      `(if ~healthy
+                           (let* [~end ~(value (get step 1) bindings cursor position)]
+                             (if (and (~(.commit operations) ~cursor ~end) ~healthy)
+                                 ~(compile-steps steps (+ index 1) bindings references
+                                                 cursor position expect operations healthy failure)
+                                 ~failure))
+                           ~failure))
+                  (symbol? (get step 0) "fold-while")
+                    (compile-observed-fold steps index bindings references cursor
+                      position expect operations healthy failure)
+                  (symbol? (get step 0) "fold-lookahead")
+                    (compile-lookahead-fold steps index bindings references cursor
+                      position expect operations healthy failure)
+                  (symbol? (get step 0) "fold-until")
+                    (compile-until-fold steps index bindings references cursor
+                      position expect operations healthy failure)
+                  (symbol? (get step 0) "fold-separated")
+                    (compile-fold steps
+                                  index
+                                  bindings
+                                  references
+                                  cursor
+                                  position
+                                  expect
+                                  operations
+                                  healthy
+                                  failure)
+                  (or (symbol? (get step 0) "each-until-end")
+                      (symbol? (get step 0) "each-until")
+                      (symbol? (get step 0) "each-until-match"))
+                    (compile-repetition step
+                      (compile-steps steps (+ index 1) bindings references cursor
+                                     position expect operations healthy failure)
+                      bindings references cursor position expect operations healthy failure)
+                  (symbol? (get step 0) "each-separated")
+                    (compile-separated step
+                                       (compile-steps steps
+                                                      (+ index 1)
+                                                      bindings
+                                                      references
+                                                      cursor
+                                                      position
+                                                      expect
+                                                      operations
+                                                      healthy
+                                                      failure)
+                                       bindings
+                                       references
+                                       cursor
+                                       position
+                                       expect
+                                       operations
+                                       healthy
+                                       failure)
+                  (symbol? (get step 0) "expect")
+                    (if (not (and (= (len step) 2)
+                                  (p/code-int? (get step 1))
+                                  (>= (p/code-int (get step 1)) 0)
+                                  (<= (p/code-int (get step 1)) 255)))
+                        (error step
+                               "expect requires a literal byte in [0,255]")
+                        `(if (~expect ~cursor (cast u8 ~(get step 1)))
+                             ~(compile-steps steps
+                                             (+ index 1)
+                                             bindings
+                                             references
+                                             cursor
+                                             position
+                                             expect
+                                             operations
+                                             healthy
+                                             failure)
+                             ~failure))
+                  (symbol? (get step 0) "bind")
+                    (if (not (and (= (len step) 3)
+                                  (p/code-sym? (get step 1))))
+                        (error step
+                               "bind requires a capture name and a producer")
+                        (if (present? (lookup bindings (get step 1)))
+                            (error step "duplicate production capture")
+                            (let* [local
+                                    (p/fresh-identifier (p/code-sym (get step
+                                                                         1)))]
+                              `(let* [~local
+                                       ~(producer (get step 2)
+                                                  bindings
+                                                  references
+                                                  cursor
+                                                  position
+                                                  operations expect healthy failure)]
+                                 (if ~healthy
+                                     ~(compile-steps steps
+                                                     (+ index 1)
+                                                     `[~@bindings
+                                                       (~(get step 1) ~local)]
+                                                     references
+                                                     cursor
+                                                     position
+                                                     expect
+                                                     operations
+                                                     healthy
+                                                     failure)
+                                     ~failure)))))
+                  (symbol? (get step 0) "finish")
+                    (if (or (!= (len step) 2)
+                            (!= (+ index 1) (len steps)))
+                        (error step
+                               "finish requires one value and must be the final step")
+                        (value (get step 1) bindings cursor position))
+                  :else (error step "unknown production sequence operator"))))))
+
+(defn* valid-table? [(table Code) (width i64) (reference bool)] (-> bool)
+  (if (not (p/code-vector? table))
+      (do
+        (error table "production bindings and references must be vectors")
+        false)
+      (let* [(mut index) 0
+            (mut valid) true]
+        (loop (if (or (>= (load index) (len table)) (not (load valid)))
+                  (break)
+                  (let* [entry (get table (load index))]
+                    (if (not (and (p/code-list? entry)
+                                  (= (len entry) width)
+                                  (p/code-sym? (get entry 0))))
+                        (do
+                          (error entry
+                                 "malformed production binding/reference")
+                          (store! valid false))
+                        (do
+                          (if reference
+                              (if (not (and (p/code-sym? (get entry 1))
+                                            (p/code-int? (get entry 2))
+                                            (>= (p/code-int (get entry 2))
+                                                0)))
+                                  (do
+                                    (error entry
+                                           "production reference expects function and nonnegative arity")
+                                    (store! valid false))
+                                  0)
+                              0)
+                          (let* [(mut previous) 0]
+                            (loop (if (or (>= (load previous)
+                                              (load index))
+                                          (not (load valid)))
+                                      (break)
+                                      (do
+                                        (if (= (p/code-sym (get (get table
+                                                                     (load previous))
+                                                                0))
+                                               (p/code-sym (get entry 0)))
+                                            (do
+                                              (error entry
+                                                     "duplicate production binding/reference")
+                                              (store! valid false))
+                                            0)
+                                        (set! previous
+                                              (+ (load previous) 1))))))))
+                    (set! index (+ (load index) 1)))))
+        (load valid))))
+
+;; Input Code is evaluated once at the boundary, before any grammar step.
+(defn* compile-inputs [(steps Code)
+                      (inputs Code)
+                      (index i64)
+                      (bindings Code)
+                      (references Code)
+                      (cursor Code)
+                      (position Code)
+                      (expect Code)
+                      (operations CursorOperations)
+                      (healthy Code)
+                      (failure Code)] (-> Code)
+  (if (>= index (len inputs))
+      (compile-steps steps
+                     0
+                     bindings
+                     references
+                     cursor
+                     position
+                     expect
+                     operations
+                     healthy
+                     failure)
+      (let* [entry (get inputs index)
+            local (p/fresh-identifier (p/code-sym (get entry 0)))]
+        `(let* [~local ~(get entry 1)]
+           ~(compile-inputs steps
+                            inputs
+                            (+ index 1)
+                            `[~@bindings (~(get entry 0) ~local)]
+                            references
+                            cursor
+                            position
+                            expect
+                            operations
+                            healthy
+                            failure)))))
+
+;; Validate grammar structure and lexical capture scopes before emitting code.
+;; Rejected grammars must not create secondary invalid generated expressions.
+(defn* invalid [(at Code) (message (slice u8))] (-> bool)
+  (error at message)
+  false)
+
+(defn* validate-value [(expression Code) (bindings Code)] (-> bool)
+  (cond (or (p/code-int? expression)
+            (p/code-string? expression)
+            (symbol? expression "true")
+            (symbol? expression "false"))
+          true
+        (and (p/code-list? expression) (> (len expression) 0)
+             (symbol? (get expression 0) "field"))
+          (if (and (= (len expression) 3) (p/code-sym? (get expression 2)))
+              (validate-value (get expression 1) bindings)
+              (invalid expression "field expects a captured value and a literal field name"))
+        (p/code-sym? expression)
+          (if (present? (lookup bindings expression))
+              true
+              (invalid expression "unknown production capture"))
+        (and (p/code-list? expression)
+             (= (len expression) 1)
+             (symbol? (get expression 0) "position"))
+          true
+        :else
+          (let* [op
+                  (if (and (p/code-list? expression) (> (len expression) 0))
+                      (scalar-operator (get expression 0))
+                      `(unknown))]
+            (if (not (p/code-sym? op))
+                (invalid expression
+                         "production arguments must be captures, literals or (position)")
+                (if (!= (len expression)
+                        (scalar-arity (get expression 0)))
+                    (invalid expression
+                             "scalar grammar operator argument count mismatch")
+                    (validate-values expression 1 bindings))))))
+
+(defn* validate-values [(form Code) (from i64) (bindings Code)] (-> bool)
+  (let* [(mut index) from
+        (mut valid) true]
+    (loop (if (or (>= (load index) (len form)) (not (load valid)))
+              (break)
+              (do
+                (store! valid (validate-value (get form (load index)) bindings))
+                (set! index (+ (load index) 1)))))
+    (load valid)))
+
+(defn* validate-prefix [(bytes Code) (operations CursorOperations)] (-> bool)
+  (if (not (p/code-sym? (.peek operations)))
+      (invalid bytes "production lookahead operation not supplied")
+      (if (not (and (p/code-vector? bytes) (> (len bytes) 0)))
+          (invalid bytes "lookahead requires a nonempty byte vector")
+          (let* [(mut index) 0
+                (mut valid) true]
+            (loop (if (or (>= (load index) (len bytes)) (not (load valid)))
+                      (break)
+                      (do
+                        (if (not (valid-byte? (get bytes (load index))))
+                            (store! valid
+                                    (invalid bytes
+                                             "lookahead byte must be in [0,255]"))
+                            0)
+                        (set! index (+ (load index) 1)))))
+            (load valid)))))
+
+(defn* validate-reference [(form Code)
+                          (from i64)
+                          (arity i64)
+                          (bindings Code)
+                          (references Code)] (-> bool)
+  (let* [entry (lookup references (get form 1))]
+    (if (not (present? entry))
+        (invalid form "undefined production reference")
+        (if (!= (p/code-int (get entry 2)) arity)
+            (invalid form "production reference argument count mismatch")
+            (validate-values form from bindings)))))
+
+(defn* validate-producer [(form Code)
+                         (bindings Code)
+                         (references Code)
+                         (operations CursorOperations)] (-> bool)
+  (if (not (and (p/code-list? form)
+                (>= (len form) 2)
+                (p/code-sym? (get form 0))))
+      (invalid form
+               "production binding expects (call RULE ...) or (construct ACTION ...)")
+      (let* [op (get form 0)]
+        (cond (symbol? op "bracket")
+                (cond (not (and (= (len form) 7) (p/code-sym? (get form 1))
+                                (p/code-sym? (get form 2)) (p/code-vector? (get form 4))
+                                (> (len (get form 4)) 0)))
+                        (invalid form "bracket expects context, completion capture, enter/body/leave and failure value")
+                      (or (= (p/code-sym (get form 1)) (p/code-sym (get form 2)))
+                          (symbol? (get form 1) "true") (symbol? (get form 1) "false")
+                          (symbol? (get form 2) "true") (symbol? (get form 2) "false")
+                          (present? (lookup bindings (get form 1)))
+                          (present? (lookup bindings (get form 2))))
+                        (invalid form "bracket needs distinct unbound context and completion captures")
+                      (not (and (p/code-list? (get form 3)) (>= (len (get form 3)) 2)
+                                (symbol? (get (get form 3) 0) "construct")
+                                (p/code-list? (get form 5)) (>= (len (get form 5)) 2)
+                                (symbol? (get (get form 5) 0) "construct")))
+                        (invalid form "bracket enter and leave must be construction producers")
+                      :else
+                        (let* [scope `[~@bindings (~(get form 1) 0)]
+                              final-scope `[~@scope (~(get form 2) false)]]
+                          (and (validate-producer (get form 3) bindings references operations)
+                               (validate-steps (get form 4) 0 scope references operations)
+                               (validate-producer (get form 5) final-scope references operations)
+                               (validate-value (get form 6) bindings))))
+              (symbol? op "sequence")
+                (if (and (= (len form) 3) (p/code-vector? (get form 2)))
+                    (and (validate-value (get form 1) bindings)
+                         (validate-steps (get form 2) 0 bindings references operations))
+                    (invalid form "sequence expects a failure value and a step vector"))
+              (symbol? op "capture")
+                (if (= (len form) 2)
+                    (validate-value (get form 1) bindings)
+                    (invalid form "capture expects one value"))
+              (symbol? op "ahead")
+                (if (= (len form) 2)
+                    (validate-prefix (get form 1) operations)
+                    (invalid form "ahead expects one byte vector"))
+              (symbol? op "ahead-byte")
+                (cond (!= (len form) 2)
+                        (invalid form "ahead-byte expects one byte value")
+                      (not (and (p/code-sym? (.peek operations))
+                                (p/code-sym? (.report operations))))
+                        (invalid form "ahead-byte requires lookahead and error-report cursor operations")
+                      (and (p/code-int? (get form 1)) (not (valid-byte? (get form 1))))
+                        (invalid form "ahead-byte literal must be in [0,255]")
+                      :else (validate-value (get form 1) bindings))
+              (symbol? op "source-byte")
+                (cond (!= (len form) 2) (invalid form "source-byte expects one absolute offset")
+                      (not (and (p/code-sym? (.source operations)) (p/code-sym? (.report operations))))
+                        (invalid form "source-byte requires source and error-report cursor operations")
+                      :else (validate-value (get form 1) bindings))
+              (symbol? op "span-equal")
+                (cond (!= (len form) 5) (invalid form "span-equal expects four source bounds")
+                      (not (and (p/code-sym? (.source operations)) (p/code-sym? (.report operations))))
+                        (invalid form "span-equal requires source and error-report cursor operations")
+                      :else (validate-values form 1 bindings))
+              (or (symbol? op "choose") (symbol? op "choose-if"))
+                (if (!= (len form) 4)
+                    (invalid form
+                             (if (symbol? op "choose")
+                                 "choose requires bytes and two producers"
+                                 "choose-if requires condition and two producers"))
+                    (and (if (symbol? op "choose")
+                             (validate-prefix (get form 1) operations)
+                             (validate-value (get form 1) bindings))
+                         (validate-producer (get form 2)
+                                            bindings
+                                            references
+                                            operations)
+                         (validate-producer (get form 3)
+                                            bindings
+                                            references
+                                            operations)))
+              (or (symbol? op "span-match")
+                  (symbol? op "prefix-match")
+                  (symbol? op "probe-lexeme")
+                  (symbol? op "require-prefix")
+                  (symbol? op "require-prefix-end")
+                  (symbol? op "require-lexeme"))
+                (if (not (and (span-arity? form)
+                              (p/code-sym? (get form 1))))
+                    (invalid form
+                             (if (symbol? op "span-match")
+                                 "span-match expects rule, start, end and depth limit"
+                                 (if (symbol? op "prefix-match")
+                                     "prefix-match expects rule, start and depth limit"
+                                     (if (symbol? op "probe-lexeme")
+                                       "probe-lexeme expects rule, start and depth limit"
+                                     (if (symbol? op "require-lexeme")
+                                         "require-lexeme expects rule, start, depth limit and syntax error code"
+                                         "require-prefix expects rule, start, depth limit and syntax error code")))))
+                    (if (not (and (p/code-sym? (.source operations))
+                                  (p/code-sym? (.report operations))))
+                        (invalid form
+                                 (if (symbol? op "require-lexeme")
+                                   "require-lexeme requires source and error-report cursor operations"
+                                   "span-match requires source and error-report cursor operations"))
+                        (let* [entry (lookup references (get form 1))]
+                          (if (not (present? entry))
+                              (invalid form "undefined production reference")
+                              (if (!= (p/code-int (get entry 2)) 3)
+                                  (invalid form
+                                           (if (symbol? op "require-lexeme")
+                                             "require-lexeme reference must declare three arguments"
+                                             "span-match reference must declare three arguments"))
+                                  (and (if (and (or (symbol? op "require-prefix")
+                                                   (symbol? op "require-prefix-end")
+                                                   (symbol? op "require-lexeme"))
+                                                (p/code-int? (get form 4))
+                                                (<= (p/code-int (get form 4)) 0))
+                                           (invalid form
+                                                    (if (symbol? op "require-lexeme")
+                                                        "require-lexeme syntax error code must be positive"
+                                                        "require-prefix syntax error code must be positive"))
+                                           true)
+                                       (validate-values form 2 bindings)))))))
+              (not (p/code-sym? (get form 1)))
+                (invalid form "production rule/action name must be a symbol")
+              (symbol? op "construct") (validate-values form 2 bindings)
+              (symbol? op "call")
+                (validate-reference form 2 (- (len form) 2) bindings references)
+              :else (invalid form "unknown production value operator")))))
+
+;; Stop predicates cannot call child parsers or output constructors. They may
+;; observe bytes, call a bounded generated source recognizer, or combine pure
+;; captured attributes. This keeps repeated recognition out of native actions.
+(defn* validate-observation [(form Code) (bindings Code) (references Code)
+                            (operations CursorOperations)] (-> bool)
+  (if (not (and (p/code-list? form) (>= (len form) 2)
+                (p/code-sym? (get form 0))))
+      (invalid form "repetition stop must be nonconsuming lookahead or a scalar capture")
+      (let* [op (get form 0)]
+        (cond (or (symbol? op "capture") (symbol? op "ahead") (symbol? op "ahead-byte")
+                  (symbol? op "probe-lexeme") (symbol? op "source-byte")
+                  (symbol? op "prefix-match") (symbol? op "span-match") (symbol? op "span-equal"))
+                (validate-producer form bindings references operations)
+              (or (symbol? op "choose") (symbol? op "choose-if"))
+                (if (!= (len form) 4)
+                    (invalid form "stop choice requires a condition and two nonconsuming branches")
+                    (and (if (symbol? op "choose")
+                             (validate-prefix (get form 1) operations)
+                             (validate-value (get form 1) bindings))
+                         (validate-observation (get form 2) bindings references operations)
+                         (validate-observation (get form 3) bindings references operations)))
+              :else (invalid form "repetition stop must be nonconsuming lookahead or a scalar capture")))))
+
+;; The observation scope is available to BODY, but cannot escape the fold.
+;; It may neither consume input nor invoke constructors or child parsers.
+(defn* validate-fold-observation [(steps Code) (index i64) (body Code)
+                                 (bindings Code) (references Code) (operations CursorOperations)] (-> bool)
+  (if (>= index (len steps))
+    (invalid steps "fold-while observation must finish with a predicate")
+    (let* [step (get steps index)]
+      (if (not (and (p/code-list? step) (> (len step) 0)))
+        (invalid step "fold-while observation must bind nonconsuming values or finish")
+        (cond (symbol? (get step 0) "finish")
+          (if (not (and (= (len step) 2) (= (+ index 1) (len steps))))
+            (invalid step "fold-while observation must end with one predicate")
+            (and (validate-value (get step 1) bindings) (validate-steps body 0 bindings references operations)))
+          (symbol? (get step 0) "bind")
+          (if (not (and (= (len step) 3) (p/code-sym? (get step 1))))
+            (invalid step "fold-while observation bind expects a capture and producer")
+            (if (present? (lookup bindings (get step 1)))
+              (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+              (and (validate-observation (get step 2) bindings references operations)
+                (validate-fold-observation steps (+ index 1) body `[~@bindings (~(get step 1) 0)] references operations))))
+          :else (invalid step "fold-while observation must bind nonconsuming values or finish"))))))
+
+(defn* validate-steps [(steps Code)
+                      (index i64)
+                      (bindings Code)
+                      (references Code)
+                      (operations CursorOperations)] (-> bool)
+  (if (>= index (len steps))
+      (invalid steps "production sequence must end with (finish VALUE)")
+      (let* [step (get steps index)]
+        (if (not (and (p/code-list? step) (> (len step) 0)))
+            (invalid step "production step must be an operator list")
+            (let* [op (get step 0)]
+              (cond (symbol? op "finish")
+                      (if (and (= (len step) 2) (= (+ index 1) (len steps)))
+                          (validate-value (get step 1) bindings)
+                          (invalid step
+                                   "finish requires one value and must be the final step"))
+                    (symbol? op "bind")
+                      (if (not (and (= (len step) 3) (p/code-sym? (get step 1))))
+                          (invalid step
+                                   "bind requires a capture name and a producer")
+                          (if (present? (lookup bindings (get step 1)))
+                              (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+                              (and (validate-producer (get step 2)
+                                                      bindings
+                                                      references
+                                                      operations)
+                                   (validate-steps steps
+                                                   (+ index 1)
+                                                   `[~@bindings
+                                                     (~(get step 1) 0)]
+                                                   references
+                                                   operations))))
+                    (symbol? op "require")
+                      (if (= (len step) 2)
+                          (and (validate-value (get step 1) bindings)
+                               (validate-steps steps
+                                               (+ index 1)
+                                               bindings
+                                               references
+                                               operations))
+                          (invalid step "require expects one scalar predicate"))
+                    (symbol? op "consume-span")
+                      (if (!= (len step) 2)
+                          (invalid step "consume-span expects one absolute source endpoint")
+                          (if (not (p/code-sym? (.commit operations)))
+                              (invalid step "consume-span requires a commit cursor operation")
+                              (and (validate-value (get step 1) bindings)
+                                   (validate-steps steps (+ index 1) bindings references operations))))
+                    (symbol? op "expect")
+                      (if (and (= (len step) 2) (valid-byte? (get step 1)))
+                          (validate-steps steps
+                                          (+ index 1)
+                                          bindings
+                                          references
+                                          operations)
+                          (invalid step
+                                   "expect requires a literal byte in [0,255]"))
+                    (symbol? op "each-until-match")
+                      (if (not (and (= (len step) 3) (effect-body? (get step 2))))
+                          (invalid step "each-until-match expects a nonconsuming predicate and body ending with (finish 0)")
+                          (if (not (p/code-sym? (.eof operations)))
+                              (invalid step "each-until-match requires an EOF cursor operation")
+                              (and (validate-observation (get step 1) bindings references operations)
+                                   (validate-steps (get step 2) 0 bindings references operations)
+                                   (validate-steps steps (+ index 1) bindings references operations))))
+                    (symbol? op "each-until")
+                      (if (not (and (= (len step) 3) (effect-body? (get step 2))))
+                          (invalid step "each-until expects a byte prefix and body ending with (finish 0)")
+                          (if (not (p/code-sym? (.eof operations)))
+                              (invalid step "each-until requires an EOF cursor operation")
+                              (and (validate-prefix (get step 1) operations)
+                                   (validate-steps (get step 2) 0 bindings references operations)
+                                   (validate-steps steps (+ index 1) bindings references operations))))
+                    (symbol? op "each-until-end")
+                      (if (not (and (= (len step) 2)
+                                    (effect-body? (get step 1))))
+                          (invalid step "each-until-end expects a body ending with (finish 0)")
+                          (if (not (p/code-sym? (.eof operations)))
+                              (invalid step "each-until-end requires an EOF cursor operation")
+                              (and (validate-steps (get step 1) 0 bindings references operations)
+                                   (validate-steps steps (+ index 1) bindings references operations))))
+                    (symbol? op "each-separated")
+                      (if (not (and (= (len step) 5)
+                                    (separated-policy? (get step 1)
+                                                       (get step 2)
+                                                       (get step 3))))
+                          (invalid step
+                                   "each-separated expects separator, closer, trailing boolean and body")
+                          (if (not (effect-body? (get step 4)))
+                              (invalid step
+                                       "separated body must be a sequence ending with (finish 0)")
+                              (and (validate-prefix `[~(get step 1)] operations)
+                                   (validate-steps (get step 4)
+                                                   0
+                                                   bindings
+                                                   references
+                                                   operations)
+                                   (validate-steps steps
+                                                   (+ index 1)
+                                                   bindings
+                                                   references
+                                                   operations))))
+                    (symbol? op "fold-while")
+                      (if (not (and (= (len step) 5) (p/code-sym? (get step 1))
+                                    (p/code-vector? (get step 3)) (p/code-vector? (get step 4))
+                                    (> (len (get step 3)) 0) (> (len (get step 4)) 0)))
+                        (invalid step "fold-while expects capture, initial value, observation sequence and body")
+                        (if (present? (lookup bindings (get step 1)))
+                          (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+                          (let* [scope `[~@bindings (~(get step 1) 0)]]
+                            (and (validate-value (get step 2) bindings)
+                              (validate-fold-observation (get step 3) 0 (get step 4) scope references operations)
+                              (validate-steps steps (+ index 1) scope references operations)))))
+                    (symbol? op "fold-lookahead")
+                      (if (not (and (= (len step) 6) (p/code-sym? (get step 1))
+                                    (p/code-vector? (get step 5)) (> (len (get step 5)) 0)
+                                    (p/code-sym? (.source operations))))
+                        (invalid step "fold-lookahead expects capture, initial value, frontier, stop predicate, body and source access")
+                        (if (present? (lookup bindings (get step 1)))
+                          (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+                          (let* [scope `[~@bindings (~(get step 1) 0)]]
+                            (and (validate-value (get step 2) bindings)
+                                 (validate-value (get step 3) scope)
+                                 (validate-value (get step 4) scope)
+                                 (validate-steps (get step 5) 0 scope references operations)
+                                 (validate-steps steps (+ index 1) scope references operations)))))
+                    (symbol? op "fold-until")
+                      (if (not (and (= (len step) 5)
+                                    (p/code-sym? (get step 1))
+                                    (p/code-vector? (get step 4))
+                                    (> (len (get step 4)) 0)))
+                          (invalid step "fold-until expects capture, initial value, scalar stop predicate and body")
+                          (if (present? (lookup bindings (get step 1)))
+                              (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+                              (let* [scope `[~@bindings (~(get step 1) 0)]]
+                                (and (validate-value (get step 2) bindings)
+                                     (validate-value (get step 3) scope)
+                                     (validate-steps (get step 4) 0 scope references operations)
+                                     (validate-steps steps (+ index 1) scope references operations)))))
+                    (symbol? op "fold-separated")
+                      (if (not (and (= (len step) 7)
+                                    (p/code-sym? (get step 1))
+                                    (separated-policy? (get step 3)
+                                                       (get step 4)
+                                                       (get step 5))
+                                    (p/code-vector? (get step 6))
+                                    (> (len (get step 6)) 0)))
+                          (invalid step
+                                   "fold-separated expects capture, initial value, separator, closer, trailing boolean and body")
+                          (if (present? (lookup bindings (get step 1)))
+                              (do (p/report step (p/code-str "duplicate production capture: " (p/code-sym (get step 1)))) false)
+                              (let* [scope `[~@bindings (~(get step 1) 0)]]
+                                (and (validate-prefix `[~(get step 3)]
+                                                      operations)
+                                     (validate-value (get step 2) bindings)
+                                     (validate-steps (get step 6)
+                                                     0
+                                                     scope
+                                                     references
+                                                     operations)
+                                     (validate-steps steps
+                                                     (+ index 1)
+                                                     scope
+                                                     references
+                                                     operations)))))
+                    :else (invalid step "unknown production sequence operator")))))))
+
+;; Low-level linking API used while replacing an existing generated frontend.
+;; INPUTS = [(capture Code)...], REFERENCES = [(rule function arity)...].
+;; The completed frontend must link every reference to a generic grammar rule;
+;; legacy links during migration are explicitly tracked by its architecture audit.
+(defn* compile-bound [(steps Code)
+                     (inputs Code)
+                     (references Code)
+                     (cursor Code)
+                     (position Code)
+                     (expect Code)
+                     (operations CursorOperations)
+                     (healthy Code)
+                     (failure Code)] (-> Code)
+  (if (not (p/code-vector? steps))
+      (do (error steps "production sequence must be a vector") failure)
+      (if (not (and (valid-table? inputs 2 false)
+                    (valid-table? references 3 true)))
+          failure
+          (if (not (validate-steps steps 0 inputs references operations))
+              failure
+              `(if ~healthy
+                   ~(compile-inputs steps
+                                    inputs
+                                    0
+                                    `[]
+                                    references
+                                    cursor
+                                    position
+                                    expect
+                                    operations
+                                    healthy
+                                    failure)
+                   ~failure)))))
+
+;; Existing straight-line callers do not need a lookahead capability.
+(defn* compile-sequence [(steps Code)
+                        (inputs Code)
+                        (references Code)
+                        (cursor Code)
+                        (position Code)
+                        (expect Code)
+                        (healthy Code)
+                        (failure Code)] (-> Code)
+  (compile-bound steps
+                 inputs
+                 references
+                 cursor
+                 position
+                 expect
+                 (CursorOperations
+                   :position position
+                   :expect expect
+                   :peek `(unavailable)
+                   :source `(unavailable)
+                   :report `(unavailable)
+ :eof `(unavailable) :commit `(unavailable))
+                 healthy
+                 failure))
+
+;; Compile-time capabilities are typed data, not another grammar/macro form.
+(defstruct CursorOperations
+  [(position Code) (expect Code) (peek Code) (source Code) (report Code) (eof Code) (commit Code)])
+
+(defn* compile-with-lookahead [(steps Code)
+                              (inputs Code)
+                              (references Code)
+                              (cursor Code)
+                              (operations CursorOperations)
+                              (healthy Code)
+                              (failure Code)] (-> Code)
+  (if (not (and (p/code-sym? (.position operations))
+                (p/code-sym? (.expect operations))
+                (p/code-sym? (.peek operations))))
+      (do (error steps "cursor operations must name functions") failure)
+      (compile-bound steps
+                     inputs
+                     references
+                     cursor
+                     (.position operations)
+                     (.expect operations)
+                     operations
+                     healthy
+                     failure)))

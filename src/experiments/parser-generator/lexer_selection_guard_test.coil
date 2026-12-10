@@ -1,0 +1,152 @@
+(module experiments.parser-generator.lexer-selection-guard-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.generator" :as generator)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+(import "experiments.parser-generator.runtime" :as runtime)
+
+;; Frozen unguarded ordered selection, independent of the new grouping code.
+(defn* linear-selection [(alternatives Code) (begin i64) (end i64) (parser Code) (state Code)] (-> Code)
+  (if (= (- end begin) 1)
+    (let* [entry (get alternatives begin) rule (get entry 2)]
+      `(if (~(generator/function-name parser rule) ~state) ~begin -1))
+    (let* [middle (+ begin (/ (- end begin) 2)) selected (p/fresh-identifier "selected")]
+      `(let* [~selected ~(linear-selection alternatives begin middle parser state)]
+        (if (or (>= ~selected 0) (!= (.fatal ~state) runtime/OK)) ~selected
+          ~(linear-selection alternatives middle end parser state))))))
+(defn definitions [(raw-name Code) (guarded-name Code)] (-> Code)
+  (let* [rules `[(short (lit "a")) (long (lit "ab")) (symbol (lit "~>"))
+                (digits (some (range 48 57))) (word (seq (lit "qu") (ref tail)))
+                (tail (some (range 97 122)))
+                (deep (ref nested)) (nested (seq (ref prefix) (lit "!")))
+                (prefix (ahead (lit "x")))
+                (negative (seq (not (ref tail)) (any)))
+                (unicode (utf8-range 128 2047))]
+         alternatives `[(emit 1 short) (emit 2 long) (emit 3 symbol) (emit 4 digits)
+                         (emit 5 word) (emit 6 deep) (emit 7 negative) (emit 8 unicode)]
+         parser (p/fresh-identifier "test-recognizer") state (p/fresh-identifier "state")
+         lowered (generator/lower-rules rules)]
+    `(do ~(generator/compile-parser-roots parser `short rules false
+             `[short long symbol digits word deep negative unicode])
+      (defn ~raw-name [(~state (ptr runtime/State))] (-> i64)
+        ~(linear-selection alternatives 0 (len alternatives) parser state))
+      (defn ~guarded-name [(~state (ptr runtime/State))] (-> i64)
+        ~(tokenizer/compile-selection alternatives 0 (len alternatives) parser state lowered)))))
+(definitions raw guarded)
+(defn compare [(source (slice u8)) (position i64) (depth i64) (limit i64)
+               (farthest i64) (fatal i64) (count i64)] (-> i64)
+  (let [left (p/alloc-stack runtime/State) right (p/alloc-stack runtime/State)]
+    (store! left (runtime/State :source source :position position :depth depth :depth-limit limit
+      :farthest farthest :fatal fatal :count count :capacity 0 :nodes (p/cast (ptr runtime/Node) 0)))
+    (store! right (load left))
+    (assert (= (raw left) (guarded right)))
+    (assert (= (.position left) (.position right))) (assert (= (.depth left) (.depth right)))
+    (assert (= (.farthest left) (.farthest right))) (assert (= (.fatal left) (.fatal right)))
+    (assert (= (.count left) (.count right)))) 0)
+(deftest lexical-first-guards-preserve-ordered-results-failures-and-resources
+  (let [memory (p/alloc-stack (array u8 2)) bytes (p/cast (ptr u8) memory)
+        source (slice::new [u8] bytes 2) (mut first) 0]
+    (loop (if (>= (load first) 256) (break)
+      (do (store! (p/index bytes 0) (cast u8 (load first)))
+        (let [(mut second) 0]
+          (loop (if (>= (load second) 256) (break)
+            (do (store! (p/index bytes 1) (cast u8 (load second)))
+                (compare source 0 0 8 0 0 0)
+                (set! second (+ (load second) 1))))))
+        (let [(mut config) 0]
+          (loop (if (>= (load config) 128) (break)
+            (let [position (% (load config) 2) depth (% (/ (load config) 2) 2)
+                  level (% (/ (load config) 4) 4)
+                  limit (if (= level 3) 8 level)
+                  farthest (if (= (% (/ (load config) 16) 2) 0) 0 9)
+                  fatal (if (= (% (/ (load config) 32) 2) 0) 0 77)
+                  count (if (= (% (/ (load config) 64) 2) 0) 0 7)]
+              (store! (p/index bytes 1) (cast u8 97))
+              (compare source position depth limit farthest fatal count)
+              (set! config (+ (load config) 1))))))
+        (set! first (+ (load first) 1))))))
+  (compare "queue!" 0 0 8 99 0 0)
+  (compare "ab" 0 0 8 0 0 0)
+  (compare "x!" 0 0 1 0 0 0)
+  (compare "" 0 0 0 9 0 7)
+  (compare "" 0 0 8 9 0 7)
+  (compare "queue!" 0 0 1 99 0 7)
+  (compare "queue!" 0 1 1 99 0 7))
+
+;; Compile a full unoptimized recognition graph from ordinary expressions.
+;; It shares no rule-choice marker or dispatch helper with the optimized graph.
+(defn define-recognition-comparison
+  [(raw-name Code) (optimized-name Code) (raw-nullable Code) (optimized-nullable Code)] (-> Code)
+  (let* [rules `[(root (choice (ref short) (ref long) (ref peek) (ref digits)
+                              (ref word) (ref deep) (ref negative) (ref unicode)))
+                (nullable-root (choice (ref word) (ref empty)))
+                (short (lit "a")) (long (lit "ab")) (peek (ahead (lit "~")))
+                (digits (some (range 48 57)))
+                (word (seq (lit "qu") (choice (ref tail) (ref upper))))
+                (tail (some (range 97 122))) (upper (some (range 65 90))) (deep (ref nested))
+                (nested (seq (ref prefix) (lit "!"))) (prefix (ahead (lit "x")))
+                (negative (seq (not (ref tail)) (any)))
+                (unicode (utf8-range 128 2047)) (empty (seq))]
+         lowered (generator/lower-rules rules)
+         reference (p/fresh-identifier "raw-recognition") candidate (p/fresh-identifier "optimized-recognition")
+         state (p/fresh-identifier "state") start (p/fresh-identifier "start")
+         functions (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len lowered)) (break)
+      (let* [rule (get lowered (load index))]
+        (p/code-list-push! functions
+          `(defn ~(generator/function-name reference (get rule 0)) [(~state (ptr runtime/State))] (-> bool)
+             (let* [~start (.position ~state)]
+               (if (runtime/enter-recognition! ~state)
+                 (runtime/leave-recognition! ~state ~start
+                   ~(generator/compile-expression (get rule 1) reference state)) false))))
+        (set! index (+ (load index) 1)))))
+    `(do ~@(p/code-list-done functions)
+       ~(generator/compile-parser-roots candidate `root rules false `[root nullable-root])
+       (defn ~raw-name [(~state (ptr runtime/State))] (-> bool)
+         (~(generator/function-name reference `root) ~state))
+       (defn ~optimized-name [(~state (ptr runtime/State))] (-> bool)
+         (~(generator/function-name candidate `root) ~state))
+       (defn ~raw-nullable [(~state (ptr runtime/State))] (-> bool)
+         (~(generator/function-name reference `nullable-root) ~state))
+       (defn ~optimized-nullable [(~state (ptr runtime/State))] (-> bool)
+         (~(generator/function-name candidate `nullable-root) ~state)))))
+(define-recognition-comparison raw-recognizer optimized-recognizer raw-nullable optimized-nullable)
+(defn same-state [(left (ptr runtime/State)) (right (ptr runtime/State))] (-> i64)
+  (assert (= (.position left) (.position right))) (assert (= (.depth left) (.depth right)))
+  (assert (= (.farthest left) (.farthest right))) (assert (= (.fatal left) (.fatal right)))
+  (assert (= (.count left) (.count right))) 0)
+(defn compare-recognition [(source (slice u8)) (position i64) (depth i64) (limit i64)
+                           (farthest i64) (fatal i64) (count i64)] (-> i64)
+  (let [left (p/alloc-stack runtime/State) right (p/alloc-stack runtime/State)
+        initial (runtime/State :source source :position position :depth depth :depth-limit limit
+          :farthest farthest :fatal fatal :count count :capacity 0 :nodes (p/cast (ptr runtime/Node) 0))]
+    (store! left initial) (store! right initial)
+    (assert (= (raw-recognizer left) (optimized-recognizer right))) (same-state left right)
+    (store! left initial) (store! right initial)
+    (assert (= (raw-nullable left) (optimized-nullable right))) (same-state left right)) 0)
+(deftest named-rule-choices-preserve-full-graphs-nullability-and-depth-exhaustion
+  (let [memory (p/alloc-stack (array u8 2)) bytes (p/cast (ptr u8) memory)
+        source (slice::new [u8] bytes 2) (mut first) 0]
+    (loop (if (>= (load first) 256) (break)
+      (do (store! (p/index bytes 0) (cast u8 (load first)))
+        (let [(mut second) 0]
+          (loop (if (>= (load second) 256) (break)
+            (do (store! (p/index bytes 1) (cast u8 (load second)))
+                (compare-recognition source 0 0 8 0 0 0)
+                (set! second (+ (load second) 1))))))
+        (let [(mut config) 0]
+          (loop (if (>= (load config) 128) (break)
+            (let [position (% (load config) 2) depth (% (/ (load config) 2) 2)
+                  level (% (/ (load config) 4) 4) limit (if (= level 3) 8 level)
+                  farthest (if (= (% (/ (load config) 16) 2) 0) 0 9)
+                  fatal (if (= (% (/ (load config) 32) 2) 0) 0 77)
+                  count (if (= (% (/ (load config) 64) 2) 0) 0 7)]
+              (store! (p/index bytes 1) (cast u8 97))
+              (compare-recognition source position depth limit farthest fatal count)
+              (set! config (+ (load config) 1))))))
+        (set! first (+ (load first) 1))))))
+  (compare-recognition "" 0 0 8 9 0 7)
+  (compare-recognition "queue!" 0 0 1 99 0 7)
+  (compare-recognition "~" 0 0 1 99 0 0)
+  (compare-recognition "queue!" 0 0 2 99 0 7)
+  (compare-recognition "quABC" 0 0 8 99 0 7)
+  (compare-recognition "quABC" 0 0 2 99 0 7))

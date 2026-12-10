@@ -1,0 +1,264 @@
+(module experiments.parser-generator.value-sequence-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+
+;; Output hooks cannot inspect input: their view contains only output storage,
+;; a resource-error slot, and immutable position values supplied by the grammar.
+(defstruct Output
+  [(calls i64) (order u64) (last-position i64) (limit i64) (error (ptr i64))])
+
+(defn error-slot [(parser (ptr cursor/Cursor))] (-> (ptr i64))
+  (field parser error))
+
+(defstruct Box [(value u64) (start i64) (end i64)])
+
+(defn record [(out (ptr Output)) (value u64) (position i64)] (-> u64)
+  (if (>= (.calls out) (.limit out))
+      (do (store! (.error out) 9) (cast u64 0))
+      (do
+        (set! (.calls out) (+ (.calls out) 1))
+        (set! (.order out)
+              (+ (* (.order out) (cast u64 10)) (cast u64 position)))
+        (set! (.last-position out) position)
+        value)))
+
+(defn pair [(out (ptr Output)) (left u64) (right u64) (position i64)] (-> u64)
+  (record out (+ (* left (cast u64 10)) right) position))
+
+(defn boxed [(out (ptr Output)) (value u64) (start i64) (end i64)] (-> Box)
+  (record out value end)
+  (Box
+    :value value
+    :start start
+    :end end))
+
+(defn enclosing [(out (ptr Output)) (child Box) (position i64)] (-> Box)
+  (boxed out (+ (.value child) (cast u64 1)) (.start child) position))
+
+;; Test-only output lowering: replace construction markers by ordinary calls.
+;; It has no recognition logic and does not modify terminal/reference steps.
+(defn lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+      (let [items (p/code-list-new)
+            (mut index) 0
+            marker
+              (and (p/code-list? code)
+                   (> (len code) 0)
+                   (sequence/symbol? (get code 0) "output"))]
+        (if marker (store! index 1) 0)
+        (loop (if (>= (load index) (len code))
+                  (break)
+                  (do
+                    (p/code-list-push! items (lower (get code (load index))))
+                    (set! index (+ (load index) 1)))))
+        (let [result (p/code-list-done items)]
+          (if (p/code-vector? code) `[~@result] result)))
+      code))
+
+(defn define-rule [(name Code)
+                   (result Code)
+                   (parameters Code)
+                   (inputs Code)
+                   (references Code)
+                   (steps Code)] (-> Code)
+  (let [parser (p/fresh-identifier "parser")]
+    `(defn ~name [(~parser (ptr cursor/Cursor)) ~@parameters] (-> ~result)
+       ~(lower (sequence/compile-sequence steps
+                                          inputs
+                                          references
+                                          parser
+                                          `cursor/position
+                                          `cursor/expect!
+                                          `(= (.error ~parser) 0)
+                                          `(zeroed ~result))))))
+
+(define-rule atom
+             u64
+             [(out (ptr Output))]
+             [(out out)]
+             []
+             [(expect 97)
+              (bind value (construct record out 7 (position)))
+              (finish value)])
+
+(define-rule bracket-pair
+             u64
+             [(out (ptr Output))]
+             [(out out)]
+             [(atom atom 1)]
+             [(expect 91)
+              (bind left (call atom out))
+              (expect 58)
+              (bind right (call atom out))
+              (expect 93)
+              (bind result (construct pair out left right (position)))
+              (finish result)])
+
+(define-rule binary-record
+             Box
+             [(out (ptr Output))]
+             [(out out)]
+             []
+             [(expect 0)
+              (expect 255)
+              (bind result (construct boxed out 42 0 (position)))
+              (finish result)])
+
+(define-rule nested-record
+             Box
+             [(out (ptr Output))]
+             [(out out)]
+             [(record binary-record 1)]
+             [(expect 60)
+              (bind child (call record out))
+              (expect 62)
+              (bind result (construct enclosing out child (position)))
+              (finish result)])
+
+(deftest test-attributed-sequence-recognizes-and-constructs-a-pair
+  (let [(mut parser)
+          (cursor/Cursor
+            :source "[a:a]tail"
+            :position 0
+            :error 0
+            :offset 0)
+        (mut out)
+          (Output
+            :calls 0
+            :order (cast u64 0)
+            :last-position -1
+            :limit 8
+            :error (error-slot parser))
+        result (bracket-pair parser out)]
+    (assert (= (.error parser) 0))
+    (assert (= result (cast u64 77)))
+    (assert (= (.position parser) 5))
+    (assert (= (.calls out) 3))
+    (assert (= (.last-position out) 5))
+    (assert (= (.order out) (cast u64 245)))))
+
+(deftest test-failed-terminal-stops-following-rules-and-construction
+  (let [(mut parser)
+          (cursor/Cursor
+            :source "[a;a]"
+            :position 0
+            :error 0
+            :offset 0)
+        (mut out)
+          (Output
+            :calls 0
+            :order (cast u64 0)
+            :last-position -1
+            :limit 8
+            :error (error-slot parser))]
+    (bracket-pair parser out)
+    (assert (= (.error parser) 1))
+    (assert (= (.offset parser) 2))
+    (assert (= (.calls out) 1))
+    (assert (= (.position parser) 2))))
+
+(deftest test-construction-resource-error-cannot-be-treated-as-a-match
+  (let [(mut parser)
+          (cursor/Cursor
+            :source "[a:a]"
+            :position 0
+            :error 0
+            :offset 0)
+        (mut out)
+          (Output
+            :calls 0
+            :order (cast u64 0)
+            :last-position -1
+            :limit 0
+            :error (error-slot parser))]
+    (bracket-pair parser out)
+    (assert (= (.error parser) 9))
+    (assert (= (.position parser) 2))
+    (assert (= (.calls out) 0))))
+
+(deftest test-typed-captures-work-for-nested-binary-grammars
+  (let [bytes (p/alloc-stack (array u8 4))]
+    (store! (p/index bytes 0) (cast u8 60))
+    (store! (p/index bytes 1) (cast u8 0))
+    (store! (p/index bytes 2) (cast u8 255))
+    (store! (p/index bytes 3) (cast u8 62))
+    (let [(mut parser)
+            (cursor/Cursor
+              :source (slice::new [u8] (p/cast (ptr u8) bytes) 4)
+              :position 0
+              :error 0
+              :offset 0)
+          (mut out)
+            (Output
+              :calls 0
+              :order (cast u64 0)
+              :last-position -1
+              :limit 8
+              :error (error-slot parser))
+          result (nested-record parser out)]
+      (assert (= (.error parser) 0))
+      (assert (= (.value result) (cast u64 43)))
+      (assert (= (.start result) 0))
+      (assert (= (.end result) 4))
+      (assert (= (.calls out) 2))
+      (assert (= (.order out) (cast u64 34))))))
+
+(defn once [(counter (ptr i64))] (-> u64)
+  (store! counter (+ (load counter) 1))
+  (cast u64 5))
+
+(define-rule captured-once
+             u64
+             [(out (ptr Output)) (counter (ptr i64))]
+             [(out out) (seed (once counter))]
+             []
+             [(expect 120)
+              (bind result (construct pair out seed seed (position)))
+              (finish result)])
+
+(deftest test-input-captures-are-evaluated-once-and-do-not-capture-generated-locals
+  (let [(mut parser)
+          (cursor/Cursor
+            :source "x"
+            :position 0
+            :error 0
+            :offset 0)
+        (mut out)
+          (Output
+            :calls 0
+            :order (cast u64 0)
+            :last-position -1
+            :limit 8
+            :error (error-slot parser))
+        counter (p/alloc-stack i64)]
+    (store! counter 0)
+    (assert (= (captured-once parser out counter) (cast u64 55)))
+    (assert (= (load counter) 1))
+    (assert (= (.calls out) 1))))
+
+(deftest test-committed-cursor-checks-start-bounds-and-eof-before-matching-nul
+  (let [(mut negative)
+          (cursor/Cursor
+            :source "a"
+            :position -1
+            :error 0
+            :offset 0)
+        (mut after)
+          (cursor/Cursor
+            :source "a"
+            :position 2
+            :error 0
+            :offset 0)
+        (mut empty)
+          (cursor/Cursor
+            :source ""
+            :position 0
+            :error 0
+            :offset 0)]
+    (assert (not (cursor/expect! negative (cast u8 97))))
+    (assert (= (.error negative) cursor/POSITION))
+    (assert (not (cursor/expect! after (cast u8 97))))
+    (assert (= (.error after) cursor/POSITION))
+    (assert (not (cursor/expect! empty (cast u8 0))))
+    (assert (= (.error empty) cursor/SYNTAX))))

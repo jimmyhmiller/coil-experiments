@@ -1,0 +1,77 @@
+(module experiments.react-hir-frontend.arrow-head-rules-test)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.tsx-grammar" :as tsx)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+(import "experiments.react-hir-frontend.parser-generator" :as generator)
+(import "experiments.react-hir-frontend.output" :as output)
+(import "experiments.react-hir-frontend.arrow-head-output" :as values)
+(import "experiments.react-hir-frontend.function-expression-rules" :as callable)
+(import "experiments.react-hir-frontend.arrow-rules" :as arrow)
+
+;; Deliberately different event packing: source offsets start at bit 8, kinds
+;; at bit 4. The grammar observes logical readers, not this representation.
+(defstruct Input [(source (ptr u8)) (source-size i64) (events (ptr u32)) (count i64)
+                  (index i64) (error i64) (offset u32)])
+(defn event-position [(event u32)] (-> u32) (p/ishr event (cast u32 8)))
+(defn event-kind [(event u32)] (-> u8) (cast u8 (p/iand (p/ishr event (cast u32 4)) (cast u32 3))))
+(defn event-line [(event u32)] (-> bool) (!= (p/iand event (cast u32 1)) (cast u32 0)))
+(defn item [(state (ptr Input)) (index i64)] (-> u32) (load (p/index (.events state) index)))
+(defn ended [(state (ptr Input)) (index i64)] (-> bool) (>= index (.count state)))
+(defn mark [(state (ptr Input))] (-> i64) (.index state))
+(defn shift [(state (ptr Input)) (index i64) (distance i64)] (-> i64) (+ index distance))
+(defn position [(state (ptr Input))] (-> u32)
+  (if (ended state (.index state)) (cast u32 (.source-size state)) (event-position (item state (.index state)))))
+(defn byte [(state (ptr Input)) (position u32)] (-> u8)
+  (if (< (cast i64 position) (.source-size state)) (load (p/index (.source state) (cast i64 position))) (cast u8 0)))
+(defn* goals [(prefix Code) (marker Code)] (-> Code)
+  (tokenizer/define-lexers `[[~prefix [(emit 1 async-arrow-prefix)]] [~marker [(emit 1 arrow-token)]]]
+    `[~@(callable/lexical-rules `"function" `"async" `46)
+      ~@(arrow/lexical-rules `"async" `40 `60 `61 `62)]))
+(goals prefix marker)
+(defn* policy [(roles Code) (code Code)] (-> Code)
+  (output/specialize-output
+    `[~@(values/actions)
+      (action input-match-error [state code offset]
+        (do (set! (.error state) code) (set! (.offset state) (cast u32 offset)) 0))]
+    roles code))
+(defn* define-head [(name Code) (prefix Code) (marker Code)] (-> Code)
+  (generator/compile-frontend-parser
+    `[(state-type Input) (parse-head ~name) (head-prefix ~prefix) (head-marker ~marker)
+      (current-position position) (input-end? ended) (input-item item) (input-mark mark) (input-shift shift)
+      (event-position event-position) (event-kind event-kind) (event-line-break event-line)
+      (source-byte byte) (ok-error 0)] `policy
+    `[~@(tsx/arrow-lookahead-productions `(arrow-lookahead test-head (function parse-head) (depth-limit 128)
+      (word-event 1) (literal-event 2) (async-prefix-lexer head-prefix) (arrow-lexer head-marker)
+      (delimiters [[40 41] [91 93] [123 125] [60 62]])
+      (annotation-prefix 58) (type-boundaries [41 44 59 125])))]))
+(define-head head prefix marker)
+(defn* check [(source Code) (tokens Code) (expected Code)] (-> Code)
+  (let [events (p/fresh-identifier "events") state (p/fresh-identifier "state") result (p/fresh-identifier "result")
+        assignments (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) (len tokens)) (break)
+      (let [entry (get tokens (load i))]
+        (p/code-list-push! assignments
+          `(store! (p/index (p/cast (ptr u32) ~events) ~(load i))
+             (p/ior (p/ishl (cast u32 ~(get entry 0)) (cast u32 8))
+               (p/ior (p/ishl (cast u32 ~(get entry 1)) (cast u32 4)) (cast u32 ~(get entry 2))))))
+        (set! i (+ (load i) 1)))))
+    `(let* [~events (p/alloc-stack (array u32 ~(len tokens))) ~state (p/alloc-stack Input)]
+      ~@(p/code-list-done assignments)
+      (store! ~state (Input :source (data ~source) :source-size (len ~source)
+        :events (p/cast (ptr u32) ~events) :count ~(len tokens) :index 0 :error 0 :offset (cast u32 0)))
+      (let [~result (head ~state)] (assert (= ~result ~expected))
+        (assert (= (.index ~state) 0)) (assert (= (.error ~state) 0))))))
+(deftest head-selection-observes-custom-input-without-moving-it
+  (check "x=>x" [[0 1 0] [1 0 0] [2 0 0] [3 1 0]] true)
+  (check "async x=>x" [[0 1 0] [6 1 0] [7 0 0] [8 0 0] [9 1 0]] true)
+  (check "(x)=>x" [[0 0 0] [1 1 0] [2 0 0] [3 0 0] [4 0 0] [5 1 0]] true)
+  (check "(x):T=>x" [[0 0 0] [1 1 0] [2 0 0] [3 0 0] [4 1 0] [5 0 0] [6 0 0] [7 1 0]] true)
+  (check "<T>(x:T)=>x" [[0 0 0] [1 1 0] [2 0 0] [3 0 0] [4 1 0] [5 0 0] [6 1 0] [7 0 0] [8 0 0] [9 0 0] [10 1 0]] true))
+(deftest nesting-islands-and-division-are-input-observations
+  (check "(x=/[)]/)=>x" [[0 0 0] [1 1 0] [2 0 0] [3 2 0] [8 0 0] [9 0 0] [10 0 0] [11 1 0]] true)
+  (check "(x=a/b)=>x/c" [[0 0 0] [1 1 0] [2 0 0] [3 1 0] [4 0 0] [5 1 0] [6 0 0] [7 0 0] [8 0 0] [9 1 0] [10 0 0] [11 1 0]] true)
+  (check "(x=()=>1)=>x" [[0 0 0] [1 1 0] [2 0 0] [3 0 0] [4 0 0] [5 0 0] [6 0 0] [7 2 0] [8 0 0] [9 0 0] [10 0 0] [11 1 0]] true))
+(deftest line-terminators-and-non-heads-do-not-commit
+  (check "x\n=>x" [[0 1 0] [2 0 1] [3 0 0] [4 1 0]] false)
+  (check "call(x)" [[0 1 0] [4 0 0] [5 1 0] [6 0 0]] false)
+  (check "(x" [[0 0 0] [1 1 0]] false))

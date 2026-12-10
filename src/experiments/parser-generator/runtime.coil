@@ -1,0 +1,276 @@
+(module experiments.parser-generator.runtime)
+(import "coil.primitive" :as p)
+
+;; Preorder concrete syntax tree. next is the first node after this subtree;
+;; direct children can be visited by starting at parent+1 and following next.
+(defstruct Node [(rule i64) (start i64) (end i64) (next i64)])
+
+(defstruct State
+  [(source (slice u8))
+   (position i64)
+   (nodes (ptr Node))
+   (count i64)
+   (capacity i64)
+   (farthest i64)
+   (fatal i64)
+   (depth i64)
+   (depth-limit i64)])
+
+(defstruct Result
+  [(ok bool) (consumed i64) (count i64) (error i64) (offset i64)])
+
+(const OK i64 0)
+
+(const SYNTAX i64 1)
+
+(const CAPACITY i64 2)
+
+(const DEPTH i64 3)
+
+(const POSITION i64 4)
+
+;; Invalid runtime configuration of a generic parsing operation.
+(const ARGUMENT i64 5)
+
+;; Recognition-only rules use the same expression compiler without allocating
+;; syntax nodes. Recursion exhaustion remains fatal and distinct from mismatch.
+(defn enter-recognition! :inline (Always) [(state (ptr State))] (-> bool)
+  (cond (!= (.fatal state) OK) false
+        (>= (.depth state) (.depth-limit state))
+          (do
+            (set! (.farthest state) (.position state))
+            (set! (.fatal state) DEPTH)
+            false)
+        :else (do (set! (.depth state) (+ (.depth state) 1)) true)))
+
+(defn leave-recognition! :inline (Always) [(state (ptr State)) (start i64) (matched bool)]
+  (-> bool)
+  (set! (.depth state) (- (.depth state) 1))
+  (if (and matched (= (.fatal state) OK))
+      true
+      (do (set! (.position state) start) false)))
+
+(defn failed! :inline (Always) [(state (ptr State))] (-> bool)
+  (if (> (load (field state position)) (load (field state farthest)))
+      (store! (field state farthest) (load (field state position)))
+      0)
+  false)
+
+(defn literal! :inline (Always) [(state (ptr State)) (text (slice u8))] (-> bool)
+  (let [at (load (field state position))
+        source (load (field state source))
+        (mut i) 0
+        (mut matches) true]
+    (loop (if (or (>= (load i) (len text)) (not (load matches)))
+              (break)
+              (do
+                (if (and (< (+ at (load i)) (len source))
+                         (= (get source (+ at (load i))) (get text (load i))))
+                    (set! i (+ (load i) 1))
+                    (do
+                      (store! (field state position) (+ at (load i)))
+                      (failed! state)
+                      (store! (field state position) at)
+                      (store! matches false))))))
+    (if (load matches)
+        (do (store! (field state position) (+ at (len text))) true)
+        false)))
+
+(defn range! :inline (Always) [(state (ptr State)) (low i64) (high i64)] (-> bool)
+  (let [at (load (field state position))
+        source (load (field state source))]
+    (if (and (< at (len source))
+             (>= (cast i64 (get source at)) low)
+             (<= (cast i64 (get source at)) high))
+        (do (store! (field state position) (+ at 1)) true)
+        (failed! state))))
+
+(defn end! :inline (Always) [(state (ptr State))] (-> bool)
+  (if (= (load (field state position)) (len (load (field state source))))
+      true
+      (failed! state)))
+
+(defn enter! [(state (ptr State)) (rule i64)] (-> i64)
+  (cond (not (= (load (field state fatal)) OK)) -1
+        (>= (load (field state depth)) (load (field state depth-limit)))
+          (do
+            (store! (field state farthest) (load (field state position)))
+            (store! (field state fatal) DEPTH)
+            -1)
+        (>= (load (field state count)) (load (field state capacity)))
+          (do
+            (store! (field state farthest) (load (field state position)))
+            (store! (field state fatal) CAPACITY)
+            -1)
+        :else
+          (let [index (load (field state count))
+                node (p/index (load (field state nodes)) index)]
+            (store! node
+                    (Node
+                      :rule rule
+                      :start (load (field state position))
+                      :end 0
+                      :next 0))
+            (store! (field state count) (+ index 1))
+            (store! (field state depth) (+ (load (field state depth)) 1))
+            index)))
+
+(defn leave! [(state (ptr State)) (index i64) (matched bool)] (-> bool)
+  (store! (field state depth) (- (load (field state depth)) 1))
+  (let [node (p/index (load (field state nodes)) index)]
+    (if (and matched (= (load (field state fatal)) OK))
+        (do
+          (store! (field node end) (load (field state position)))
+          (store! (field node next) (load (field state count)))
+          true)
+        (do
+          (store! (field state position) (load (field node start)))
+          (store! (field state count) index)
+          false))))
+
+(defn result [(state (ptr State)) (matched bool)] (-> Result)
+  (let [fatal (load (field state fatal))]
+    (Result
+      :ok (and matched (= fatal OK))
+      :consumed (load (field state position))
+      :count (if (and matched (= fatal OK)) (load (field state count)) 0)
+      :error (if (= fatal OK) (if matched OK SYNTAX) fatal)
+      :offset (load (field state farthest)))))
+
+;; Match a lexicographic interval of fixed-width byte tuples. Every position has
+;; an explicit alphabet [minimum[i],maximum[i]]. This is a generic byte operation,
+;; not a Unicode or language recognizer. Its caller supplies validated bounds.
+;; Tracking endpoint ties avoids expanding the interval into a branching tree.
+(defn byte-interval! :inline (Never)
+  [(state (ptr State)) (low (slice u8)) (high (slice u8))
+   (minimum (slice u8)) (maximum (slice u8))] (-> bool)
+  (let [width (len low) start (.position state)
+        (mut index) 0 (mut low-tie) true (mut high-tie) true (mut matched) true]
+    (if (or (= width 0) (!= width (len high))
+            (!= width (len minimum)) (!= width (len maximum)))
+      (do (if (= (.fatal state) OK)
+            (do (set! (.fatal state) ARGUMENT) (set! (.farthest state) start)) 0)
+          false)
+      (do
+        (loop (if (or (>= (load index) width) (not (load matched))) (break)
+          (let [floor (if (load low-tie) (get low (load index)) (get minimum (load index)))
+                ceiling (if (load high-tie) (get high (load index)) (get maximum (load index)))
+                at (.position state)]
+            (if (range! state (cast i64 floor) (cast i64 ceiling))
+              (let [byte (get (.source state) at)]
+                (store! low-tie (and (load low-tie) (= byte (get low (load index)))))
+                (store! high-tie (and (load high-tie) (= byte (get high (load index)))))
+                (set! index (+ (load index) 1)))
+              (store! matched false)))))
+        (if (load matched) true (do (set! (.position state) start) false))))))
+
+;; Ordered choice of byte intervals, encoded as a one-byte width followed by
+;; four width-byte tuples (low, high, minimum, maximum). Larger intervals use
+;; byte-interval! directly. This compact representation contains no rule calls
+;; or captures; failed alternatives retain exactly the same farthest position.
+(defn byte-choices! :inline (Never) [(state (ptr State)) (encoded (slice u8))] (-> bool)
+  (let [(mut index) 0 (mut matched) false]
+    (loop (if (or (>= (load index) (len encoded)) (load matched) (!= (.fatal state) OK)) (break)
+      (let [width (cast i64 (get encoded (load index))) begin (+ (load index) 1)
+            end (+ begin (* width 4))]
+        (if (or (= width 0) (> end (len encoded)))
+          (do (set! (.fatal state) ARGUMENT) (set! (.farthest state) (.position state)))
+          (do
+            (set! matched (byte-interval! state
+              (slice::new [u8] (p/index (data encoded) begin) width)
+              (slice::new [u8] (p/index (data encoded) (+ begin width)) width)
+              (slice::new [u8] (p/index (data encoded) (+ begin (* width 2))) width)
+              (slice::new [u8] (p/index (data encoded) (+ begin (* width 3))) width)))
+            (set! index end))))))
+    (load matched)))
+
+;; Finite call-free PEG programs. A node is an opcode, a little-endian u32
+;; absolute end offset, and its payload. Opcodes: range, literal, seq, choice,
+;; end, byte-set, and disjoint-prefix dispatch. The last two preserve the native
+;; compiler's proven shortcuts: skipped alternatives must not change farthest.
+;; Rule entry/depth and CST capture remain in the generated caller.
+(defn* program-end [(program (slice u8)) (at i64)] (-> i64)
+  (+ (cast i64 (get program (+ at 1)))
+     (+ (* (cast i64 (get program (+ at 2))) 256)
+        (+ (* (cast i64 (get program (+ at 3))) 65536)
+           (* (cast i64 (get program (+ at 4))) 16777216)))))
+
+(defn* finite-program-at! :inline (Never)
+  [(state (ptr State)) (program (slice u8)) (at i64)] (-> bool)
+  (if (!= (.fatal state) OK) false
+    (if (or (< at 0) (> at (- (len program) 5)))
+      (do (set! (.fatal state) ARGUMENT) (set! (.farthest state) (.position state)) false)
+      (let* [op (get program at) end (program-end program at) begin (+ at 5)]
+        (if (or (< end begin) (> end (len program)) (> op (cast u8 6)))
+          (do (set! (.fatal state) ARGUMENT) (set! (.farthest state) (.position state)) false)
+          (cond (= op (cast u8 0))
+                  (if (= end (+ begin 2))
+                    (range! state (cast i64 (get program begin)) (cast i64 (get program (+ begin 1))))
+                    (do (set! (.fatal state) ARGUMENT) false))
+                (= op (cast u8 1))
+                  (literal! state (slice::new [u8] (p/index (data program) begin) (- end begin)))
+                (= op (cast u8 4))
+                  (if (= end begin) (end! state) (do (set! (.fatal state) ARGUMENT) false))
+                (= op (cast u8 5))
+                  (if (and (< begin end) (= (finite-mask-end program begin) end))
+                    (if (< (.position state) (len (.source state)))
+                      (if (finite-mask? program begin (cast i64 (get (.source state) (.position state))))
+                        (do (set! (.position state) (+ (.position state) 1)) true)
+                        (failed! state)) (failed! state))
+                    (do (set! (.fatal state) ARGUMENT) false))
+                (= op (cast u8 6)) (finite-dispatch! state program begin end)
+                :else
+                  (let* [sequence (= op (cast u8 2)) start (.position state)
+                         (mut cursor) begin (mut answer) sequence]
+                    (loop (if (or (>= (load cursor) end) (!= (.fatal state) OK)
+                                  (!= (load answer) sequence)) (break)
+                      (let* [child (load cursor)
+                             matched (finite-program-at! state program child)]
+                        (set! answer matched)
+                        (if (or (!= (.fatal state) OK) (!= matched sequence)) (break)
+                          (let* [next (program-end program child)]
+                            (if (> next end)
+                              (do (set! (.fatal state) ARGUMENT) (break))
+                              (set! cursor next)))))))
+                    (if (and (load answer) (= (.fatal state) OK)) true
+                      (do (set! (.position state) start) false)))))))))
+
+(defn* finite-mask? [(program (slice u8)) (at i64) (byte i64)] (-> bool)
+  (let* [count (cast i64 (get program at)) begin (+ at 1)]
+    (if (= count 0)
+      (!= (p/iand (cast u64 (get program (+ begin (/ byte 8))))
+                   (p/ishl (cast u64 1) (cast u64 (% byte 8)))) (cast u64 0))
+      (let* [(mut index) 0 (mut found) false]
+        (loop (if (or (>= (load index) count) (load found)) (break)
+          (let* [offset (+ begin (* (load index) 2))]
+            (set! found (and (>= byte (cast i64 (get program offset)))
+                            (<= byte (cast i64 (get program (+ offset 1))))))
+            (set! index (+ (load index) 1)))))
+        (load found)))))
+
+(defn* finite-mask-end [(program (slice u8)) (at i64)] (-> i64)
+  (let* [count (cast i64 (get program at))]
+    (+ at (if (= count 0) 33 (+ 1 (* count 2))))))
+
+(defn* finite-dispatch! :inline (Never)
+  [(state (ptr State)) (program (slice u8)) (begin i64) (end i64)] (-> bool)
+  (if (>= (.position state) (len (.source state))) (failed! state)
+    (let* [byte (cast i64 (get (.source state) (.position state)))
+           (mut cursor) begin (mut selected) false (mut answer) false]
+      (loop (if (or (>= (load cursor) end) (load selected) (!= (.fatal state) OK)) (break)
+        (if (>= (load cursor) end)
+          (do (set! (.fatal state) ARGUMENT) (break))
+          (let* [child (finite-mask-end program (load cursor))]
+            (if (> child (- end 5))
+              (do (set! (.fatal state) ARGUMENT) (break)) 0)
+            (let* [next (program-end program child)]
+            (if (or (< next (+ child 5)) (> next end))
+              (do (set! (.fatal state) ARGUMENT) (break))
+              (do (if (finite-mask? program (load cursor) byte)
+                    (do (set! selected true) (set! answer (finite-program-at! state program child))) 0)
+                  (set! cursor next))))))))
+      (if (load selected) (load answer) (failed! state)))))
+
+(defn* finite-program! :inline (Never)
+  [(state (ptr State)) (program (slice u8))] (-> bool)
+  (finite-program-at! state program 0))

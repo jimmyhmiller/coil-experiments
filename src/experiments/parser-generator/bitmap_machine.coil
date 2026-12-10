@@ -1,0 +1,292 @@
+;;; Compile a closed finite-state transducer over classified byte bitmaps.
+;;; Transitions contain only class/flag predicates, channel emissions, boolean
+;;; register assignments, and state changes. No native recognition escape exists.
+(module experiments.parser-generator.bitmap-machine)
+(import "coil.primitive" :as p)
+(import "coil.simd" :as v)
+(import "experiments.parser-generator.attributed-program" :as records)
+
+(defstruct Context [(classes Code) (flags Code) (bit Code) (next-bit Code) (next-byte Code)
+  (next-valid Code) (at-end Code) (alphabet Code) (valid Code)])
+
+(defn symbol? [(code Code) (name (slice u8))] (-> bool) (records/symbol? code name))
+(defn form? [(code Code) (name (slice u8))] (-> bool) (records/form? code name))
+(defn reject [(code Code) (message (slice u8))] (-> Code) (p/report code message) `false)
+(defn lookup [(entries Code) (name Code)] (-> Code)
+  (let [(mut result) `false (mut found) false]
+    (for entry entries
+      (if (p/code-eq (get entry 0) name) (do (set! result (get entry 1)) (set! found true)) 0))
+    (if (load found) (load result) (reject name "undefined bitmap-machine name"))))
+(defn field-access [(object Code) (name Code)] (-> Code)
+  `(~(p/code-symbol (p/code-str "." (p/code-sym name))) ~object))
+(defn keyword [(name Code)] (-> Code) (p/code-symbol (p/code-str ":" (p/code-sym name))))
+(defn mode-index [(modes Code) (name Code)] (-> Code)
+  (let [(mut result) `false (mut found) false]
+    (for index (range 0 (len modes))
+      (if (p/code-eq (get (get modes index) 0) name) (do (set! result `~index) (set! found true)) 0))
+    (if (load found) (load result) (reject name "undefined bitmap-machine mode"))))
+
+;; Predicates use (is CLASS), (next CLASS), (flag REGISTER), and booleans.
+;; Bitmap conditions are exact for classes and conservative for flags when
+;; computing the event frontier. Ordinary spans execute the declared default.
+(defn predicate [(value Code) (context Context) (bitmap bool) (abstract bool)] (-> Code)
+  (let [classes (.classes context) flags (.flags context) bit (.bit context) next-bit (.next-bit context) next-byte (.next-byte context) next-valid (.next-valid context) at-end (.at-end context) alphabet (.alphabet context) valid (.valid context)]
+(cond (symbol? value "true") (if bitmap valid `true)
+        (symbol? value "false") (if bitmap `(cast u64 0) `false)
+        (or (form? value "is") (form? value "next") (form? value "flag"))
+          (if (!= (len value) 2) (reject value "bitmap predicate expects one name")
+            (let [name (get value 1)]
+              (if (form? value "flag")
+                (if abstract valid (lookup flags name))
+                (let [column (lookup classes name) byte (lookup alphabet name)]
+                  (if bitmap
+                    (if (form? value "is") column
+                      `(p/ior (p/ishr ~column (cast u64 1))
+                        (if (and ~next-valid (= ~next-byte (cast u8 ~byte)))
+                          (p/ishl (cast u64 1) (cast u64 ~at-end)) (cast u64 0))))
+                    (if (form? value "is") `(!= (p/iand ~column ~bit) (cast u64 0))
+                      `(if ~at-end (and ~next-valid (= ~next-byte (cast u8 ~byte)))
+                        (!= (p/iand ~column ~next-bit) (cast u64 0)))))))))
+        (form? value "not")
+          (if (!= (len value) 2) (reject value "bitmap not expects one predicate")
+            (if (and abstract (or (form? (get value 1) "and") (form? (get value 1) "or")))
+              (predicate (negated (get value 1)) context bitmap abstract)
+            (if (and abstract (form? (get value 1) "flag")) valid
+              (let [child (predicate (get value 1) (Context :classes classes :flags flags :bit bit :next-bit next-bit :next-byte next-byte :next-valid next-valid :at-end at-end :alphabet alphabet :valid valid) bitmap abstract)]
+                (if bitmap `(p/iand ~valid (p/inot ~child)) `(not ~child))))))
+        (or (form? value "and") (form? value "or"))
+          (if (< (len value) 3) (reject value "bitmap boolean expression needs at least two operands")
+            (let [(mut result) (predicate (get value 1) (Context :classes classes :flags flags :bit bit :next-bit next-bit :next-byte next-byte :next-valid next-valid :at-end at-end :alphabet alphabet :valid valid) bitmap abstract)
+                  operation (if bitmap (if (form? value "and") `p/iand `p/ior) (get value 0))]
+              (for index (range 2 (len value))
+                (set! result `(~operation ~(load result)
+                  ~(predicate (get value index) (Context :classes classes :flags flags :bit bit :next-bit next-bit :next-byte next-byte :next-valid next-valid :at-end at-end :alphabet alphabet :valid valid) bitmap abstract))))
+              (load result)))
+        :else (reject value "unknown bitmap-machine predicate"))))
+
+(defn flag-value [(value Code) (flags Code)] (-> Code)
+  (cond (or (symbol? value "true") (symbol? value "false")) value
+        (form? value "flag") (if (= (len value) 2) (lookup flags (get value 1)) (reject value "flag expects one register"))
+        (form? value "not") (if (= (len value) 2) `(not ~(flag-value (get value 1) flags)) (reject value "not expects one flag value"))
+        :else (reject value "register assignment expects a boolean, flag, or negation")))
+(defn actions [(steps Code) (channels Code) (flags Code) (modes Code) (mode Code) (span Code) (default? bool)] (-> Code)
+  (let [out (p/code-list-new)]
+    (if (not (p/code-vector? steps)) (reject steps "bitmap actions must be a vector")
+      (for step steps
+        (cond (and (form? step "emit") (= (len step) 2))
+                (let [target (lookup channels (get step 1))]
+                  (p/code-list-push! out `(store! ~target (p/ior (load ~target) ~span))))
+              (and (form? step "goto") (= (len step) 2))
+                (if default? (do (reject step "ordinary-span defaults cannot change mode") 0)
+                  (p/code-list-push! out `(store! ~mode ~(mode-index modes (get step 1)))))
+              (and (form? step "set") (= (len step) 3))
+                (let [target (lookup flags (get step 1)) value (get step 2)]
+                  (if (and default? (not (or (symbol? value "true") (symbol? value "false"))))
+                    (do (reject step "ordinary-span defaults require constant register assignments") 0)
+                    (p/code-list-push! out `(store! ~target ~(flag-value value (loaded flags))))))
+              :else (do (reject step "unknown bitmap-machine action") 0))))
+    `(do ~@(p/code-list-done out) 0)))
+(defn loaded [(bindings Code)] (-> Code)
+  (let [out (p/code-list-new)]
+    (for binding bindings (p/code-list-push! out `(~(get binding 0) (load ~(get binding 1)))))
+    `[~@(p/code-list-done out)]))
+(defn mode-default [(modes Code) (mode Code) (channels Code) (flags Code) (span Code)] (-> Code)
+  (let [out (p/code-list-new)]
+    (for index (range 0 (len modes))
+      (p/code-list-push! out `(= (load ~mode) ~index))
+      (p/code-list-push! out (actions (get (get modes index) 2) channels flags modes mode span true)))
+    `(cond ~@(p/code-list-done out) :else 0)))
+(defn mode-events [(modes Code) (mode Code) (context Context)] (-> Code)
+ (let [classes (.classes context) flags (.flags context) alphabet (.alphabet context) next-byte (.next-byte context) has-next (.next-valid context) count (.at-end context) valid (.valid context)]
+(let [out (p/code-list-new)]
+    (for index (range 0 (len modes))
+      (let [(mut mask) `(cast u64 0)]
+        (for transition (get (get modes index) 3)
+          (set! mask `(p/ior ~(load mask)
+            ~(predicate (get transition 0) (Context :classes classes :flags (loaded flags) :bit `false :next-bit `false :next-byte next-byte :next-valid has-next :at-end `(- ~count 1) :alphabet alphabet :valid valid) true true))))
+        (p/code-list-push! out `(= (load ~mode) ~index)) (p/code-list-push! out (load mask))))
+    `(cond ~@(p/code-list-done out) :else (cast u64 0)))))
+(defn mode-step [(modes Code) (mode Code) (classes Code) (flags Code) (channels Code) (context Context)] (-> Code)
+ (let [alphabet (.alphabet context) bit (.bit context) next-byte (.next-byte context) has-next (.next-valid context) at-end (.at-end context)]
+(let [out (p/code-list-new)]
+    (for index (range 0 (len modes))
+      (let [entry (get modes index) branches (p/code-list-new)]
+        (for transition (get entry 3)
+          (p/code-list-push! branches (predicate (get transition 0) (Context :classes classes :flags (loaded flags) :bit bit :next-bit `(p/ishl ~bit (cast u64 1)) :next-byte next-byte :next-valid has-next :at-end at-end :alphabet alphabet :valid `false) false false))
+          (p/code-list-push! branches (actions (get transition 1) channels flags modes mode bit false)))
+        (p/code-list-push! out `(= (load ~mode) ~index))
+        (p/code-list-push! out `(cond ~@(p/code-list-done branches)
+          :else ~(actions (get entry 2) channels flags modes mode bit true)))))
+    `(cond ~@(p/code-list-done out) :else 0))))
+
+(defn result [(state-type Code) (chunk-type Code) (channels Code) (channel-fields Code) (flags Code) (mode Code)] (-> Code)
+  (let [fields (p/code-list-new) state-fields (p/code-list-new)]
+    (for entry channels
+      (p/code-list-push! fields (keyword (lookup channel-fields (get entry 0))))
+      (p/code-list-push! fields `(load ~(get entry 1))))
+    (p/code-list-push! state-fields `:mode) (p/code-list-push! state-fields `(load ~mode))
+    (for entry flags
+      (p/code-list-push! state-fields (keyword (get entry 0))) (p/code-list-push! state-fields `(load ~(get entry 1))))
+    `(~chunk-type ~@(p/code-list-done fields) :state (~state-type ~@(p/code-list-done state-fields)))))
+
+(defn compile-kernel [(declaration Code) (roles Code) (strategy Code)] (-> Code)
+  (let [slow (symbol? strategy "slow") scalar (symbol? strategy "scalar") alphabet (records/rule-field declaration "classes") channel-fields (records/rule-field declaration "channels")
+        flag-declarations (records/rule-field declaration "flags") modes (records/rule-field declaration "modes")
+        state-type (lookup roles `state-type) chunk-type (lookup roles `chunk-type)
+        parameters (p/code-list-new) arguments (p/code-list-new) classes (p/code-list-new) flags (p/code-list-new) channels (p/code-list-new)
+        locals (p/code-list-new) mode (p/fresh-identifier "machine-mode") initial (p/fresh-identifier "machine-state")
+        count (p/fresh-identifier "machine-count") next-byte (p/fresh-identifier "machine-next-byte") has-next (p/fresh-identifier "machine-has-next")
+        remaining (p/fresh-identifier "machine-remaining") relevant (p/fresh-identifier "machine-events") index (p/fresh-identifier "machine-index")
+        bit (p/fresh-identifier "machine-bit") span (p/fresh-identifier "machine-span") valid (p/fresh-identifier "machine-valid")]
+    (for entry alphabet
+      (let [name (p/fresh-identifier (p/code-sym (get entry 0))) byte (get entry 1)]
+        (if (not (and (p/code-int? byte) (>= (p/code-int byte) 0) (<= (p/code-int byte) 255)))
+          (do (reject byte "bitmap alphabet values must be bytes") 0) 0)
+        (p/code-list-push! classes `(~(get entry 0) ~name)) (p/code-list-push! parameters `(~name u64)) (p/code-list-push! arguments name)))
+    (for entry flag-declarations
+      (let [name (p/fresh-identifier (p/code-sym (get entry 0)))]
+        (p/code-list-push! flags `(~(get entry 0) ~name))
+        (p/code-list-push! locals `(mut ~name)) (p/code-list-push! locals (field-access initial (get entry 0)))))
+    (for entry channel-fields
+      (let [name (p/fresh-identifier (p/code-sym (get entry 0)))]
+        (p/code-list-push! channels `(~(get entry 0) ~name)) (p/code-list-push! locals `(mut ~name)) (p/code-list-push! locals `(cast u64 0))))
+    (let [class-code `[~@(p/code-list-done classes)] flag-code `[~@(p/code-list-done flags)] channel-code `[~@(p/code-list-done channels)]
+          defaults (mode-default modes mode channel-code flag-code (if slow span valid))
+          events (mode-events modes mode (Context :classes class-code :flags flag-code :alphabet alphabet :next-byte next-byte :next-valid has-next :at-end count :valid valid :bit `false :next-bit `false))
+          final (result state-type chunk-type channel-code channel-fields flag-code mode)
+          always (p/code-list-new)]
+      (for entry (records/rule-field declaration "always")
+        (let [target (lookup channel-code (get entry 0))
+              mask (predicate (get entry 1) (Context :classes class-code :flags `[] :bit `false :next-bit `false :next-byte next-byte :next-valid has-next :at-end `(- ~count 1) :alphabet alphabet :valid valid) true false)]
+          (p/code-list-push! always `(store! ~target (p/iand ~valid ~mask)))))
+      `(defn* ~(lookup roles (if scalar `scalar-events (if slow `slow `events))) :inline ~(if (or slow scalar) `(Never) `(Always))
+         [(~count i64) ~@(p/code-list-done parameters) (~next-byte u8) (~has-next bool) (~initial ~state-type)] (-> ~chunk-type)
+         (let [~valid (v/bits-low ~count) (mut ~mode) (.mode ~initial) ~@(p/code-list-done locals)]
+           ~@(p/code-list-done always)
+           ~(if scalar
+             `(do (let [(mut ~index) 0]
+                (loop (if (>= (load ~index) ~count) (break)
+                  (let [~bit (p/ishl (cast u64 1) (cast u64 (load ~index)))]
+                    ~(mode-step modes mode class-code flag-code channel-code (Context :classes class-code :flags flag-code :alphabet alphabet :bit bit :next-bit `false :next-byte next-byte :next-valid has-next :at-end `(= (+ (load ~index) 1) ~count) :valid `false))
+                    (set! ~index (+ (load ~index) 1)))))) ~final)
+             (if slow
+             `(do
+                (let [(mut ~remaining) ~valid]
+                  (loop
+                    (let [~relevant (p/iand (load ~remaining) ~events)]
+                      (if (= ~relevant (cast u64 0))
+                        (do (let [~span (load ~remaining)] (if (!= ~span (cast u64 0)) ~defaults 0)) (break))
+                        (let [~index (cast i64 (p/ctz ~relevant)) ~bit (p/ishl (cast u64 1) (cast u64 ~index))
+                              ~span (p/iand (load ~remaining) (- ~bit (cast u64 1)))]
+                          (if (!= ~span (cast u64 0)) ~defaults 0)
+                          ~(mode-step modes mode class-code flag-code channel-code (Context :classes class-code :flags flag-code :alphabet alphabet :bit bit :next-bit `false :next-byte next-byte :next-valid has-next :at-end `(= (+ ~index 1) ~count) :valid `false))
+                          (store! ~remaining (p/iand (load ~remaining) (p/inot (p/ior ~bit (- ~bit (cast u64 1)))))))))))
+                ~final)
+             `(if (= (p/iand ~valid ~events) (cast u64 0))
+                (do (if (> ~count 0) ~defaults 0) ~final)
+                (~(lookup roles `slow) ~count ~@(p/code-list-done arguments) ~next-byte ~has-next ~initial)))))))))
+
+(defn compile-vector [(declaration Code) (roles Code) (scalar bool)] (-> Code)
+  (let [width (p/fresh-identifier "machine-width") bytes (p/fresh-identifier "machine-bytes")
+        count (p/fresh-identifier "machine-count") requested (p/fresh-identifier "machine-requested")
+        next-byte (p/fresh-identifier "machine-next-byte") has-next (p/fresh-identifier "machine-has-next") initial (p/fresh-identifier "machine-initial")
+        columns (p/code-list-new)]
+    (for entry (records/rule-field declaration "classes")
+      (p/code-list-push! columns
+        `(p/iand (v/bits-low ~count)
+          (v/mask->bits (v/v= ~bytes (v/vsplat [u8 ~width] (cast u8 ~(get entry 1))))))))
+    `(defn ~(lookup roles (if scalar `scalar `vector)) [(const ~width i64)]
+       [(~bytes (vec u8 ~width)) (~requested i64) (~next-byte u8) (~has-next bool) (~initial ~(lookup roles `state-type))]
+       (-> ~(lookup roles `chunk-type))
+       (let [~count (cond (< ~requested 0) 0 (> ~requested ~width) ~width (> ~requested 64) 64 :else ~requested)]
+         (~(lookup roles (if scalar `scalar-events `events)) ~count ~@(p/code-list-done columns) ~next-byte ~has-next ~initial)))))
+
+(defn validate-names [(entries Code) (width i64)] (-> bool)
+  (let [(mut valid) true]
+    (if (not (p/code-vector? entries)) (do (reject entries "bitmap declaration entries must be vectors") (set! valid false))
+      (for index (range 0 (len entries))
+        (let [entry (get entries index)]
+          (if (not (and (p/code-vector? entry) (= (len entry) width) (p/code-sym? (get entry 0))))
+            (do (reject entry "invalid bitmap declaration entry") (set! valid false))
+            (for prior (range 0 index)
+              (let [previous (get entries prior)]
+                (if (and (p/code-vector? previous) (> (len previous) 0) (p/code-eq (get previous 0) (get entry 0)))
+                  (do (reject entry "duplicate bitmap declaration name") (set! valid false)) 0)))))))
+    (load valid)))
+(defn compile [(declaration Code) (roles Code)] (-> Code)
+  (let [modes (records/rule-field declaration "modes") flags (records/rule-field declaration "flags")
+        classes (records/rule-field declaration "classes") channels (records/rule-field declaration "channels")
+        initial (records/rule-field declaration "initial") definitions (p/code-list-new) fields (p/code-list-new)]
+    (if (not (and (validate-names modes 4) (validate-names flags 2) (validate-names classes 2) (validate-names channels 2))) `(do)
+      (do
+        (for index (range 0 (len modes))
+          (let [entry (get modes index)]
+            (if (not (p/code-sym? (get entry 1))) (do (reject entry "mode constant must be a symbol") 0) 0)
+            (if (not (p/code-vector? (get entry 3))) (do (reject entry "mode transitions must be a vector") 0)
+              (for transition (get entry 3)
+                (if (not (and (p/code-vector? transition) (= (len transition) 2)))
+                  (do (reject transition "transition expects [PREDICATE ACTIONS]") 0) 0)))
+            (p/code-list-push! definitions `(const ~(if (has-role? roles `mode-constants) (lookup (lookup roles `mode-constants) (get entry 0)) (get entry 1)) i64 ~index))))
+        (for flag flags
+          (if (not (or (symbol? (get flag 1) "true") (symbol? (get flag 1) "false")))
+            (do (reject flag "initial registers must be booleans") 0) 0)
+          (p/code-list-push! fields (keyword (get flag 0))) (p/code-list-push! fields (get flag 1)))
+        `(do ~@(p/code-list-done definitions)
+          (defn* ~(lookup roles `initial) [] (-> ~(lookup roles `state-type))
+            (~(lookup roles `state-type) :mode ~(mode-index modes initial) ~@(p/code-list-done fields)))
+          ~(compile-kernel declaration roles `scalar)
+          ~(compile-kernel declaration roles `slow)
+          ~(compile-kernel declaration roles `fast)
+          ~(compile-vector declaration roles true)
+          ~(compile-vector declaration roles false)
+          ~@(if (has-role? roles `prefilter) `[~(compile-prefilter declaration roles)] `[])
+          ~@(if (has-role? roles `initial?) `[~(compile-initial-predicate declaration roles)] `[]))))))
+
+(defn negated [(value Code)] (-> Code)
+  (cond (symbol? value "true") `false (symbol? value "false") `true
+        (form? value "not") (get value 1)
+        (or (form? value "and") (form? value "or"))
+          (let [out (p/code-list-new)]
+            (p/code-list-push! out (if (form? value "and") `or `and))
+            (for index (range 1 (len value)) (p/code-list-push! out (negated (get value index))))
+            (p/code-list-done out))
+        :else `(not ~value)))
+(defn potential [(value Code) (classes Code) (valid Code)] (-> Code)
+  (cond (symbol? value "true") valid (symbol? value "false") `(cast u64 0)
+        (form? value "is") (lookup classes (get value 1))
+        (or (form? value "next") (form? value "flag")) valid
+        (form? value "not")
+          (let [child (get value 1)]
+            (cond (or (form? child "next") (form? child "flag")) valid
+                  (form? child "is") `(p/iand ~valid (p/inot ~(lookup classes (get child 1))))
+                  :else (potential (negated child) classes valid)))
+        (or (form? value "and") (form? value "or"))
+          (let [(mut result) (potential (get value 1) classes valid)
+                operation (if (form? value "and") `p/iand `p/ior)]
+            (for index (range 2 (len value)) (set! result `(~operation ~(load result) ~(potential (get value index) classes valid))))
+            (load result))
+        :else (reject value "unknown transition prefilter predicate")))
+(defn has-role? [(roles Code) (name Code)] (-> bool)
+  (let [(mut found) false]
+    (for role roles (if (p/code-eq (get role 0) name) (set! found true) 0)) (load found)))
+(defn compile-prefilter [(declaration Code) (roles Code)] (-> Code)
+  (let [width (p/fresh-identifier "prefilter-width") bytes (p/fresh-identifier "prefilter-bytes") valid (p/fresh-identifier "prefilter-valid")
+        classes (p/code-list-new) locals (p/code-list-new) modes (records/rule-field declaration "modes")
+        selected (p/code-int (mode-index modes (records/rule-field declaration "initial")))
+        (mut events) `(cast u64 0)]
+    (for entry (records/rule-field declaration "classes")
+      (let [local (p/fresh-identifier (p/code-sym (get entry 0)))]
+        (p/code-list-push! classes `(~(get entry 0) ~local))
+        (p/code-list-push! locals local)
+        (p/code-list-push! locals `(v/mask->bits (v/v= ~bytes (v/vsplat [u8 ~width] (cast u8 ~(get entry 1))))))))
+    (let [bindings `[~@(p/code-list-done classes)]]
+      (for transition (get (get modes selected) 3) (set! events `(p/ior ~(load events) ~(potential (get transition 0) bindings valid))))
+      `(defn ~(lookup roles `prefilter) :inline (Always) [(const ~width i64)] [(~bytes (vec u8 ~width))] (-> bool)
+        (let [~valid (v/bits-low ~width) ~@(p/code-list-done locals)] (!= ~(load events) (cast u64 0)))))))
+(defn compile-initial-predicate [(declaration Code) (roles Code)] (-> Code)
+  (let [state (p/fresh-identifier "initial-state") checks (p/code-list-new)]
+    (p/code-list-push! checks `(= (.mode ~state) ~(mode-index (records/rule-field declaration "modes") (records/rule-field declaration "initial"))))
+    (for flag (records/rule-field declaration "flags")
+      (p/code-list-push! checks `(= ~(field-access state (get flag 0)) ~(get flag 1))))
+    `(defn* ~(lookup roles `initial?) :inline (Always) [(~state ~(lookup roles `state-type))] (-> bool)
+      (and true ~@(p/code-list-done checks)))))

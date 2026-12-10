@@ -1,0 +1,799 @@
+(module experiments.parser-generator.separated-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+(import "experiments.parser-generator.generator" :use [define-recognizer])
+(import "experiments.parser-generator.runtime" :as runtime)
+
+(defstruct Output [(count i64) (sum u64) (limit i64) (error (ptr i64))])
+
+(defn append! [(out (ptr Output)) (value u64)] (-> i64)
+  (if (>= (.count out) (.limit out))
+      (store! (.error out) 9)
+      (do
+        (set! (.sum out) (+ (* (.sum out) (cast u64 10)) value))
+        (set! (.count out) (+ (.count out) 1))))
+  0)
+
+(defn lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+      (let [items (p/code-list-new)
+            (mut index) 0
+            marker
+              (and (p/code-list? code)
+                   (> (len code) 0)
+                   (sequence/symbol? (get code 0) "output"))]
+        (if marker (store! index 1) 0)
+        (loop (if (>= (load index) (len code))
+                  (break)
+                  (do
+                    (p/code-list-push! items (lower (get code (load index))))
+                    (set! index (+ (load index) 1)))))
+        (let [result (p/code-list-done items)]
+          (if (p/code-vector? code) `[~@result] result)))
+      code))
+
+(defn define-rule [(name Code) (result Code) (steps Code) (references Code)]
+  (-> Code)
+  (let [parser (p/fresh-identifier "parser")
+        out (p/fresh-identifier "out")]
+    `(defn ~name [(~parser (ptr cursor/Cursor)) (~out (ptr Output))]
+       (-> ~result)
+       ~(lower (sequence/compile-with-lookahead steps
+                                                `[(out ~out)]
+                                                references
+                                                parser
+                                                (sequence/CursorOperations
+                                                  :position `cursor/position
+                                                  :expect `cursor/expect!
+                                                  :peek `cursor/at?
+                                                  :source `cursor/source
+                                                  :report `cursor/report!
+ :eof `(unavailable) :commit `(unavailable))
+                                                `(= (.error ~parser) 0)
+                                                `(do
+                                                   (cursor/fail! ~parser)
+                                                   (zeroed ~result)))))))
+
+(define-rule atom-a u64 [(expect 97) (finish 1)] [])
+
+(define-rule atom-b u64 [(expect 98) (expect 98) (finish 2)] [])
+
+(define-rule strict-list
+             u64
+             [(expect 60)
+              (each-separated 59
+                              62
+                              false
+                              [(bind item
+                                     (choose [98 98] (call b out) (call a out)))
+                               (bind ignored (construct append! out item))
+                               (finish 0)])
+              (expect 62)
+              (finish 7)]
+             [(a atom-a 1) (b atom-b 1)])
+
+(define-rule holes
+             u64
+             [(expect 91)
+              (each-separated 44
+                              93
+                              true
+                              [(bind item
+                                     (choose [44] (capture 0) (call a out)))
+                               (bind ignored (construct append! out item))
+                               (finish 0)])
+              (expect 93)
+              (finish 8)]
+             [(a atom-a 1)])
+
+(defstruct Snapshot [(count i64) (sum u64)])
+
+(defn run [(text (slice u8)) (holes? bool) (limit i64)] (-> Snapshot)
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (store! parser
+            (cursor/Cursor
+              :source text
+              :position 0
+              :error 0
+              :offset 0))
+    (store! out
+            (Output
+              :count 0
+              :sum (cast u64 0)
+              :limit limit
+              :error (field parser error)))
+    (if holes? (holes parser out) (strict-list parser out))
+    (Snapshot :count (.count out) :sum (.sum out))))
+
+(deftest separated-grammar-matches-empty-multiple-and-alternative-children
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (store! parser
+            (cursor/Cursor
+              :source "<a;bb;a>tail"
+              :position 0
+              :error 0
+              :offset 0))
+    (store! out
+            (Output
+              :count 0
+              :sum (cast u64 0)
+              :limit 10
+              :error (field parser error)))
+    (assert (= (strict-list parser out) (cast u64 7)))
+    (assert (= (.position parser) 8))
+    (assert (= (.count out) 3))
+    (assert (= (.sum out) (cast u64 121)))
+    (set! (.source parser) "<>")
+    (set! (.position parser) 0)
+    (assert (= (strict-list parser out) (cast u64 7)))
+    (assert (= (.position parser) 2))
+    (assert (= (.count out) 3))))
+
+(deftest separated-grammar-allows-declared-holes-and-trailing-separators
+  (let [result (run "[,,a,]" true 10)]
+    (assert (= (.count result) 3))
+    (assert (= (.sum result) (cast u64 1))))
+  (assert (= (.count (run "[]" true 10)) 0)))
+
+(deftest separated-grammar-stops-after-child-or-output-failure
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (store! parser
+            (cursor/Cursor
+              :source "<a;bb;a>"
+              :position 0
+              :error 0
+              :offset 0))
+    (store! out
+            (Output
+              :count 0
+              :sum (cast u64 0)
+              :limit 1
+              :error (field parser error)))
+    (assert (= (strict-list parser out) (cast u64 0)))
+    (assert (= (.error parser) 9))
+    (assert (= (.position parser) 5))
+    (assert (= (.count out) 1))
+    (store! parser
+            (cursor/Cursor
+              :source "<a;>"
+              :position 0
+              :error 0
+              :offset 0))
+    (set! (.count out) 0)
+    (set! (.limit out) 10)
+    (assert (= (strict-list parser out) (cast u64 0)))
+    (assert (= (.error parser) cursor/SYNTAX))
+    (assert (= (.offset parser) 3))
+    (assert (= (.position parser) 3))
+    (assert (= (.count out) 1))))
+
+(deftest lookahead-is-pure-bounded-and-does-not-confuse-nul-with-eof
+  (let [parser (p/alloc-stack cursor/Cursor)]
+    (store! parser
+            (cursor/Cursor
+              :source "abc"
+              :position 1
+              :error 0
+              :offset 0))
+    (assert (cursor/at? parser 0 (cast u8 98)))
+    (assert (cursor/at? parser 1 (cast u8 99)))
+    (assert (not (cursor/at? parser -1 (cast u8 97))))
+    (assert (not (cursor/at? parser 9223372036854775807 (cast u8 0))))
+    (set! (.position parser) 3)
+    (assert (not (cursor/at? parser 0 (cast u8 0))))
+    (set! (.position parser) -1)
+    (assert (not (cursor/at? parser 0 (cast u8 0))))
+    (assert (= (.error parser) 0))))
+
+(defstruct Entry [(value u64)])
+
+(defn entry [(value u64)] (-> Entry)
+  (Entry :value value))
+
+(defn append-entry! [(out (ptr Output)) (item Entry)] (-> i64)
+  (append! out (.value item)))
+
+(define-rule typed-atom
+             Entry
+             [(expect 65) (bind item (construct entry 3)) (finish item)]
+             [])
+
+(define-rule binary-list
+             u64
+             [(expect 1)
+              (each-separated 0
+                              2
+                              true
+                              [(bind item
+                                     (choose [0]
+                                             (construct entry 0)
+                                             (call atom out)))
+                               (bind ignored (construct append-entry! out item))
+                               (finish 0)])
+              (expect 2)
+              (finish 9)]
+             [(atom typed-atom 1)])
+
+(define-rule nested
+             u64
+             [(expect 60)
+              (each-separated 59
+                              62
+                              false
+                              [(bind item
+                                     (choose [60]
+                                             (call nested out)
+                                             (call atom out)))
+                               (bind ignored (construct append! out item))
+                               (finish 0)])
+              (expect 62)
+              (finish 7)]
+             [(nested nested 1) (atom atom-a 1)])
+
+(deftest repeated-body-supports-typed-children-and-binary-zero-separators
+  (let [bytes (p/cast (ptr u8) (p/alloc-stack (array u8 5)))
+        parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (store! bytes (cast u8 1))
+    (store! (p/index bytes 1) (cast u8 0))
+    (store! (p/index bytes 2) (cast u8 0))
+    (store! (p/index bytes 3) (cast u8 65))
+    (store! (p/index bytes 4) (cast u8 2))
+    (store! parser
+            (cursor/Cursor
+              :source (slice::new [u8] bytes 5)
+              :position 0
+              :error 0
+              :offset 0))
+    (store! out
+            (Output
+              :count 0
+              :sum (cast u64 0)
+              :limit 10
+              :error (field parser error)))
+    (assert (= (binary-list parser out) (cast u64 9)))
+    (assert (= (.count out) 3))
+    (assert (= (.sum out) (cast u64 3)))
+    (set! (.source parser) (slice::new [u8] bytes 4))
+    (set! (.position parser) 0)
+    (assert (= (binary-list parser out) (cast u64 0)))
+    (assert (= (.error parser) cursor/SYNTAX))
+    (assert (= (.offset parser) 4))))
+
+(deftest separated-bodies-can-call-other-generated-separated-rules
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (store! parser
+            (cursor/Cursor
+              :source "<<a>;a>"
+              :position 0
+              :error 0
+              :offset 0))
+    (store! out
+            (Output
+              :count 0
+              :sum (cast u64 0)
+              :limit 10
+              :error (field parser error)))
+    (assert (= (nested parser out) (cast u64 7)))
+    (assert (= (.position parser) 7))
+    (assert (= (.count out) 3))
+    (assert (= (.sum out) (cast u64 171)))))
+
+(defn define-metadata-rule [(name Code)
+                            (minimum Code)
+                            (maximum Code)
+                            (allow-b Code)] (-> Code)
+  `(define-rule ~name
+                i64
+                [(expect 60)
+                 (fold-separated info
+                                 0
+                                 59
+                                 62
+                                 true
+                                 [(bind marked (ahead [98 98]))
+                                  (bind item
+                                        (choose-if marked
+                                                   (call b out)
+                                                   (call a out)))
+                                  (bind ignored (construct append! out item))
+                                  (finish (bit-or (add info 2) (if marked 1 0)))])
+                 (expect 62)
+                 (require (and (>= (bit-and info -2) (add ~minimum ~minimum))
+                               (<= (bit-and info -2) (add ~maximum ~maximum))))
+                 (require (or ~allow-b (= (bit-and info 1) 0)))
+                 (finish info)]
+                [(a atom-a 1) (b atom-b 1)]))
+
+(define-metadata-rule ranged 1 3 true)
+
+(define-metadata-rule strict-count 2 2 false)
+
+(defn add-entry [(accumulator Entry) (item Entry)] (-> Entry)
+  (Entry :value (+ (* (.value accumulator) (cast u64 10)) (.value item))))
+
+(define-rule typed-fold
+             Entry
+             [(expect 91)
+              (bind seed (construct entry 0))
+              (fold-separated total
+                              seed
+                              44
+                              93
+                              false
+                              [(bind item (call atom out))
+                               (bind next (construct add-entry total item))
+                               (finish next)])
+              (expect 93)
+              (finish total)]
+             [(atom typed-atom 1)])
+
+(define-rule guarded
+             u64
+             [(require false)
+              (bind ignored (construct append! out 9))
+              (finish 5)]
+             [])
+
+(defn initialize [(parser (ptr cursor/Cursor))
+                  (out (ptr Output))
+                  (text (slice u8))
+                  (limit i64)] (-> i64)
+  (store! parser
+          (cursor/Cursor
+            :source text
+            :position 0
+            :error 0
+            :offset 0))
+  (store! out
+          (Output
+            :count 0
+            :sum (cast u64 0)
+            :limit limit
+            :error (field parser error)))
+  0)
+
+(deftest folded-attributes-count-and-record-prefix-provenance
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "<a;bb;a>" 10)
+    (assert (= (ranged parser out) 7))
+    (assert (= (.position parser) 8))
+    (assert (= (.sum out) (cast u64 121)))
+    (assert (= (.count out) 3))
+    (initialize parser out "<a;a;>" 10)
+    (assert (= (strict-count parser out) 4))
+    (assert (= (.error parser) 0))))
+
+(deftest grammar-guards-change-count-and-provenance-policy
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "<a>" 10)
+    (assert (= (ranged parser out) 2))
+    (initialize parser out "<a>" 10)
+    (assert (= (strict-count parser out) 0))
+    (assert (= (.error parser) cursor/SYNTAX))
+    (assert (= (.offset parser) 3))
+    (initialize parser out "<bb;a>" 10)
+    (assert (= (ranged parser out) 5))
+    (initialize parser out "<bb;a>" 10)
+    (assert (= (strict-count parser out) 0))
+    (assert (= (.offset parser) 6))))
+
+(deftest typed-folds-support-record-accumulators
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "[A,A]" 10)
+    (assert (= (.value (typed-fold parser out)) (cast u64 33)))
+    (assert (= (.position parser) 5))
+    (assert (= (.error parser) 0))))
+
+(deftest fold-failure-stops-before-later-children-and-closing-terminal
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "<a;bb;a>" 1)
+    (assert (= (ranged parser out) 0))
+    (assert (= (.error parser) 9))
+    (assert (= (.count out) 1))
+    (assert (= (.position parser) 5))))
+
+(deftest false-guard-stops-construction-and-preserves-first-error
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "" 10)
+    (assert (= (guarded parser out) (cast u64 0)))
+    (assert (= (.error parser) cursor/SYNTAX))
+    (assert (= (.offset parser) 0))
+    (assert (= (.count out) 0))
+    (set! (.error parser) 9)
+    (set! (.offset parser) 17)
+    (guarded parser out)
+    (assert (= (.error parser) 9))
+    (assert (= (.offset parser) 17))))
+
+(define-recognizer token root [(root (seq (lit "abc") (end)))])
+
+(define-recognizer token-prefix root [(root (lit "abc"))])
+
+(defn define-span-rule [(name Code)
+                        (target Code)
+                        (start Code)
+                        (end Code)
+                        (limit Code)] (-> Code)
+  `(define-rule ~name
+                bool
+                [(bind matched (span-match target ~start ~end ~limit))
+                 (finish matched)]
+                [(target ~target 3)]))
+
+(define-span-rule bounded token 2 5 8)
+
+(define-span-rule prefix-only token-prefix 2 6 8)
+
+(define-span-rule short-span token 2 4 8)
+
+(define-span-rule depth-span token 2 5 0)
+
+(define-span-rule negative-span token -1 2 8)
+
+(define-span-rule reversed-span token 5 2 8)
+
+(define-span-rule oversized-span token 2 7 8)
+
+(define-rule fatal-span
+             u64
+             [(bind matched (span-match token 2 5 0))
+              (bind ignored (construct append! out 9))
+              (finish 7)]
+             [(token token 3)])
+
+(define-rule false-span
+             u64
+             [(bind matched (span-match token 2 5 8))
+              (bind ignored (construct append! out 9))
+              (finish 7)]
+             [(token token 3)])
+
+(deftest bounded-source-predicates-use-exact-spans-without-moving-the-cursor
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (bounded parser out))
+    (assert (= (.position parser) 0))
+    (assert (= (.error parser) 0))
+    (assert (not (prefix-only parser out)))
+    (assert (= (.error parser) 0))
+    (assert (not (short-span parser out)))
+    (assert (= (.error parser) 0))))
+
+(deftest source-mismatch-remains-a-false-predicate-without-error
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabz!" 10)
+    (assert (not (bounded parser out)))
+    (assert (= (.error parser) 0))
+    (assert (= (false-span parser out) (cast u64 7)))
+    (assert (= (.count out) 1))
+    (assert (= (.position parser) 0))))
+
+(deftest source-predicate-resource-errors-cannot-fall-through-as-mismatch
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (fatal-span parser out) (cast u64 0)))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))
+    (assert (= (.count out) 0))
+    (assert (= (.position parser) 0))
+    (negative-span parser out)
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))))
+
+(deftest invalid-source-span-bounds-report-position-without-reading-input
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (not (negative-span parser out)))
+    (assert (= (.error parser)
+               (+ sequence/MATCH-RESOURCE-BASE runtime/POSITION)))
+    (assert (= (.offset parser) -1))
+    (initialize parser out "xxabc!" 10)
+    (assert (not (reversed-span parser out)))
+    (assert (= (.offset parser) 5))
+    (initialize parser out "xxabc!" 10)
+    (assert (not (oversized-span parser out)))
+    (assert (= (.offset parser) 2))))
+
+(defn touch [(out (ptr Output))] (-> (ptr Output))
+  (set! (.count out) (+ (.count out) 1))
+  out)
+
+(defn define-entry-test [(name Code)] (-> Code)
+  (let [parser (p/fresh-identifier "parser")
+        out (p/fresh-identifier "out")]
+    `(defn ~name [(~parser (ptr cursor/Cursor)) (~out (ptr Output))] (-> bool)
+       ~(lower (sequence/compile-with-lookahead `[(finish true)]
+                                                `[(out (touch ~out))]
+                                                `[]
+                                                parser
+                                                (sequence/CursorOperations
+                                                  :position `cursor/position
+                                                  :expect `cursor/expect!
+                                                  :peek `cursor/at?
+                                                  :source `cursor/source
+                                                  :report `cursor/report!
+ :eof `(unavailable) :commit `(unavailable))
+                                                `(= (.error ~parser) 0)
+                                                `(do
+                                                   (cursor/fail! ~parser)
+                                                   false))))))
+
+(define-entry-test checked-entry)
+
+(deftest unhealthy-entry-stops-before-input-capture-evaluation
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "" 10)
+    (set! (.error parser) 9)
+    (set! (.offset parser) 17)
+    (assert (not (checked-entry parser out)))
+    (assert (= (.count out) 0))
+    (assert (= (.error parser) 9))
+    (assert (= (.offset parser) 17))
+    (initialize parser out "" 10)
+    (assert (checked-entry parser out))
+    (assert (= (.count out) 1))))
+
+(define-rule prefix-source
+             bool
+             [(bind matched (prefix-match token-prefix 2 8)) (finish matched)]
+             [(token-prefix token-prefix 3)])
+
+(define-rule prefix-source-depth
+             bool
+             [(bind matched (prefix-match token-prefix 2 0))
+              (bind ignored (construct append! out 9))
+              (finish matched)]
+             [(token-prefix token-prefix 3)])
+
+(define-rule prefix-source-bounds
+             bool
+             [(bind matched (prefix-match token-prefix 99 8)) (finish matched)]
+             [(token-prefix token-prefix 3)])
+
+(deftest source-prefix-predicate-accepts-a-prefix-without-consuming-or-requiring-eof
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (prefix-source parser out))
+    (assert (= (.position parser) 0))
+    (assert (= (.error parser) 0))
+    (initialize parser out "xxabz!" 10)
+    (assert (not (prefix-source parser out)))
+    (assert (= (.position parser) 0))
+    (assert (= (.error parser) 0))))
+
+(deftest source-prefix-resource-and-position-errors-remain-fatal
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (not (prefix-source-depth parser out)))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))
+    (assert (= (.count out) 0))
+    (initialize parser out "xxabc!" 10)
+    (assert (not (prefix-source-bounds parser out)))
+    (assert (= (.error parser)
+               (+ sequence/MATCH-RESOURCE-BASE runtime/POSITION)))
+    (assert (= (.offset parser) 99))))
+
+(define-recognizer two-step-prefix root [(root (seq (lit "ab") (lit "c")))])
+
+(define-rule required-source-prefix
+             bool
+             [(bind matched (require-prefix target 2 8 9))
+              (bind ignored (construct append! out 1))
+              (finish matched)]
+             [(target two-step-prefix 3)])
+
+(define-rule required-source-prefix-depth
+             bool
+             [(bind matched (require-prefix target 2 0 9))
+              (bind ignored (construct append! out 1))
+              (finish matched)]
+             [(target two-step-prefix 3)])
+
+(deftest committed-source-prefix-reports-grammar-offset-and-stops-effects
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (required-source-prefix parser out))
+    (assert (= (.count out) 1))
+    (assert (= (.position parser) 0))
+    (initialize parser out "xxabz!" 10)
+    (assert (not (required-source-prefix parser out)))
+    (assert (= (.error parser) 9))
+    (assert (= (.offset parser) 4))
+    (assert (= (.count out) 0))
+    (assert (= (.position parser) 0))))
+
+(deftest committed-source-prefix-preserves-resource-errors-and-first-failure
+  (let [parser (p/alloc-stack cursor/Cursor)
+        out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (not (required-source-prefix-depth parser out)))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))
+    (assert (= (.count out) 0))
+    (assert (not (required-source-prefix parser out)))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))))
+
+(define-rule source-prefix-end
+             i64
+             [(bind end (require-prefix-end target 2 8 9))
+              (bind ignored (construct append! out 1))
+              (finish end)]
+             [(target two-step-prefix 3)])
+
+(define-rule source-prefix-end-depth
+             i64
+             [(bind end (require-prefix-end target 2 0 9))
+              (bind ignored (construct append! out 1))
+              (finish end)]
+             [(target two-step-prefix 3)])
+
+(define-rule source-prefix-end-bounds
+             i64
+             [(bind end (require-prefix-end target 99 8 9))
+              (bind ignored (construct append! out 1))
+              (finish end)]
+             [(target two-step-prefix 3)])
+
+(deftest committed-source-prefix-end-is-absolute-and-nonconsuming
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (source-prefix-end parser out) 5))
+    (assert (= (.position parser) 0))
+    (assert (= (.count out) 1))
+    (initialize parser out "xxabz!" 10)
+    (assert (= (source-prefix-end parser out) 0))
+    (assert (= (.error parser) 9))
+    (assert (= (.offset parser) 4))
+    (assert (= (.count out) 0))))
+
+(deftest committed-source-prefix-end-stops-effects-on-depth-and-bounds-failure
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (source-prefix-end-depth parser out) 0))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/DEPTH)))
+    (assert (= (.offset parser) 2))
+    (assert (= (.count out) 0))
+    (assert (= (source-prefix-end parser out) 0))
+    (assert (= (.offset parser) 2))
+    (assert (= (.count out) 0))
+    (initialize parser out "xxabc!" 10)
+    (assert (= (source-prefix-end-bounds parser out) 0))
+    (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/POSITION)))
+    (assert (= (.offset parser) 99))
+    (assert (= (.count out) 0))))
+
+;; A captured error code must obey the same contract as a literal code. The
+;; recognizer and construction functions here are shared with earlier tests.
+(defn define-captured-code-rule [(name Code) (operation Code) (code Code) (limit Code)]
+  (-> Code)
+  (define-rule name `i64
+    `[(bind syntax-code (capture ~code))
+      (bind matched (~operation target 2 ~limit syntax-code))
+      (bind ignored (construct append! out 1))
+      (finish 7)]
+    `[(target two-step-prefix 3)]))
+
+(define-captured-code-rule captured-zero require-prefix 0 8)
+(define-captured-code-rule captured-negative require-prefix -9 8)
+(define-captured-code-rule captured-end-zero require-prefix-end 0 8)
+(define-captured-code-rule captured-end-negative require-prefix-end -9 8)
+(define-captured-code-rule captured-positive require-prefix 17 8)
+(define-captured-code-rule captured-zero-no-depth require-prefix 0 0)
+
+(defn assert-invalid-code [(parser (ptr cursor/Cursor)) (out (ptr Output))] (-> i64)
+  (assert (= (.error parser) (+ sequence/MATCH-RESOURCE-BASE runtime/ARGUMENT)))
+  (assert (= (.offset parser) 2))
+  (assert (= (.position parser) 0))
+  (assert (= (.count out) 0))
+  0)
+
+(deftest captured-nonpositive-codes-reject-both-required-producers-before-matching
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-zero parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-negative parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-end-zero parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-end-negative parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-zero-no-depth parser out) 0))
+    (assert-invalid-code parser out)))
+
+(deftest captured-nonpositive-codes-cannot-turn-a-required-miss-into-success
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabz!" 10)
+    (assert (= (captured-zero parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabz!" 10)
+    (assert (= (captured-negative parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabz!" 10)
+    (assert (= (captured-end-zero parser out) 0))
+    (assert-invalid-code parser out)
+    (initialize parser out "xxabz!" 10)
+    (assert (= (captured-end-negative parser out) 0))
+    (assert-invalid-code parser out)))
+
+(deftest captured-positive-codes-preserve-required-success-and-syntax-diagnostics
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (captured-positive parser out) 7))
+    (assert (= (.error parser) 0))
+    (assert (= (.position parser) 0))
+    (assert (= (.count out) 1))
+    (initialize parser out "xxabz!" 10)
+    (assert (= (captured-positive parser out) 0))
+    (assert (= (.error parser) 17))
+    (assert (= (.offset parser) 4))
+    (assert (= (.count out) 0))))
+
+(deftest captured-code-validation-keeps-existing-errors-sticky
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (cursor/report! parser 29 5)
+    (assert (= (captured-zero parser out) 0))
+    (assert (= (.error parser) 29))
+    (assert (= (.offset parser) 5))
+    (assert (= (.count out) 0))))
+
+(define-rule selected-required-code i64
+  [(bind code (capture 0))
+   (bind result (choose [120] (capture true) (require-prefix target 2 8 code)))
+   (bind ignored (construct append! out 1))
+   (finish 7)]
+  [(target two-step-prefix 3)])
+
+(deftest invalid-captured-code-in-an-unselected-producer-is-not-evaluated
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabc!" 10)
+    (assert (= (selected-required-code parser out) 7))
+    (assert (= (.error parser) 0))
+    (assert (= (.count out) 1))
+    (initialize parser out "yyabc!" 10)
+    (assert (= (selected-required-code parser out) 0))
+    (assert-invalid-code parser out)))
+
+(define-rule optional-prefix-and-span bool
+  [(bind prefix (prefix-match target 2 8))
+   (bind exact (span-match target 2 5 8))
+   (bind ignored (construct append! out 1))
+   (finish (and prefix exact))]
+  [(target two-step-prefix 3)])
+
+(deftest optional-prefix-and-span-misses-still-permit-the-continuation
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize parser out "xxabz!" 10)
+    (assert (not (optional-prefix-and-span parser out)))
+    (assert (= (.error parser) 0))
+    (assert (= (.count out) 1))
+    (initialize parser out "xxabc!" 10)
+    (assert (optional-prefix-and-span parser out))
+    (assert (= (.error parser) 0))
+    (assert (= (.count out) 1))))

@@ -1,0 +1,120 @@
+(module experiments.react-hir-frontend.name-output-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.name-scope" :as names)
+(import "experiments.react-hir-frontend.name-values" :as values)
+(import "experiments.react-hir-frontend.name-output" :as actions)
+(import "experiments.react-hir-frontend.output" :as output)
+
+;; The semantic output view deliberately has no source/cursor/parser capability.
+(defstruct View [(names (ptr values/Context)) (error i64) (error-offset u32) (body-runs i64)])
+
+(defn define-action [(name Code) (view Code) (body Code)] (-> Code)
+  `(defn ~name [(~view (ptr View))] (-> u32)
+     (output/specialize-output
+       [~@(actions/actions)
+        (action input-match-error [state code offset]
+          (do (if (= (.error state) 0)
+                (do (set! (.error state) code) (set! (.error-offset state) (cast u32 offset))) 0) 0))]
+       [(expected-error 2)] ~body)))
+
+(define-action run-scope view
+  (output with-name-scope view 0 (cast u32 0)
+    (do (set! (.body-runs view) (+ (.body-runs view) 1))
+        (output names-reference view 17 0 1 0)
+        (output names-declare view 17 0 1 0 0 0)
+        (cast u32 123))))
+
+(define-action fail-body view
+  (output with-name-scope view 0 (cast u32 0)
+    (do (set! (.body-runs view) (+ (.body-runs view) 1))
+        (set! (.error view) 7) (set! (.error-offset view) (cast u32 42))
+        (cast u32 123))))
+
+(deftest semantic-frame-restores-scope-and-resolves-without-parser-access
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)
+        view (p/alloc-stack View)]
+    (values/initialize! context registry "x")
+    (store! view (View :names context :error 0 :error-offset (cast u32 0) :body-runs 0))
+    (assert (= (run-scope view) (cast u32 123)))
+    (assert (= (.current context) 0)) (assert (= (.body-runs view) 1))
+    (values/validate! context)
+    (assert (= (values/error context) names/OK)) (assert (= (.error view) 0))
+    (values/destroy! context)))
+
+(deftest semantic-frame-restores-its-parent-after-child-error
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)
+        view (p/alloc-stack View)]
+    (values/initialize! context registry "x")
+    (store! view (View :names context :error 0 :error-offset (cast u32 0) :body-runs 0))
+    (assert (= (fail-body view) (cast u32 123)))
+    (assert (= (.current context) 0)) (assert (= (.body-runs view) 1))
+    (assert (= (.error view) 7)) (assert (= (.error-offset view) (cast u32 42)))
+    (assert (= (run-scope view) (cast u32 0)))
+    (assert (= (.body-runs view) 1))
+    (values/destroy! context)))
+
+(deftest failed-or-missing-semantic-storage-prevents-body-effects
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)
+        view (p/alloc-stack View)]
+    (values/initialize! context registry "x")
+    (names/fail! registry names/CAPACITY 9)
+    (store! view (View :names context :error 0 :error-offset (cast u32 0) :body-runs 0))
+    (assert (= (run-scope view) (cast u32 0)))
+    (assert (= (.error view) 102)) (assert (= (.error-offset view) (cast u32 9)))
+    (assert (= (.body-runs view) 0))
+    (values/destroy! context)
+    (store! view (View :names (p/cast (ptr values/Context) 0) :error 0
+                      :error-offset (cast u32 0) :body-runs 0))
+    (assert (= (run-scope view) (cast u32 0)))
+    (assert (= (.error view) 105)) (assert (= (.body-runs view) 0))))
+
+(define-action quoted-key-collision view
+  (let [parent (output enter-name-scope view 0)]
+    (output names-attribute-key view 2 0 4 false 0)
+    (output names-attribute-key view 2 5 14 true 5)
+    (output leave-name-scope view parent)
+    (output names-validate view)
+    (cast u32 (.error view))))
+(deftest recognized-string-literal-and-identifier-spans-share-decoded-key-identity
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)
+        view (p/alloc-stack View)]
+    (values/initialize! context registry "type \"\\x74ype\"")
+    (store! view (View :names context :error 0 :error-offset (cast u32 0) :body-runs 0))
+    (assert (= (quoted-key-collision view) (cast u32 2)))
+    (assert (= (.error-offset view) (cast u32 5))) (assert (= (.current context) 0))
+    (values/destroy! context)))
+
+(deftest parameter-sets-compare-recognized-canonical-names
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)]
+    (values/initialize! context registry "x \\u0078")
+    (let [parent (values/enter-parameters! context 0)]
+      (values/add-parameter! context 0 1)
+      (values/add-parameter! context 2 8)
+      (values/suspend-parameters! context)
+      (values/restore-parameters! context parent)
+      (values/validate! context)
+      (assert (= (values/error context) names/DUPLICATE))
+      (assert (= (values/offset context) 2)))
+    (values/destroy! context)))
+
+(deftest nested-parameter-phases-and-initializer-bindings-are-independent
+  (let [registry (p/alloc-stack names/Registry) context (p/alloc-stack values/Context)]
+    (values/initialize! context registry "x x y")
+    (let [outer (values/enter-parameters! context 0)]
+      (values/add-parameter! context 0 1)
+      (let [expression (values/suspend-parameters! context)]
+        (values/add-parameter! context 2 3)
+        (let [inner (values/enter-parameters! context 2)]
+          (values/add-parameter! context 2 3)
+          (values/suspend-parameters! context)
+          (values/add-parameter! context 2 3)
+          (values/restore-parameters! context inner))
+        (values/restore-parameters! context expression))
+      (values/add-parameter! context 4 5)
+      (values/suspend-parameters! context)
+      (values/restore-parameters! context outer)
+      (values/validate! context)
+      (assert (= (values/error context) names/OK))
+      (assert (= (.declaration-count registry) 3))
+      (assert (= (.parameters context) -1)))
+    (values/destroy! context)))

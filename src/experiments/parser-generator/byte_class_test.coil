@@ -1,0 +1,149 @@
+(module experiments.parser-generator.byte-class-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.generator"
+        :as generator
+        :use
+        [define-parser define-recognizer])
+(import "experiments.parser-generator.runtime" :as runtime)
+
+(define-parser all-bytes
+               root
+               [(root (seq (some (choice (range 0 127) (range 128 255))) (end)))])
+
+(define-recognizer all-bytes-prefix
+                   root
+                   [(root (seq (some (choice (range 0 127) (range 128 255)))
+                               (end)))])
+
+(define-recognizer direct-class
+                   root
+                   [(root (seq (some (choice (lit "a") (range 98 99)))
+                               (lit "!")))])
+
+(define-recognizer referenced-class
+                   root
+                   [(root (seq (some (ref byte)) (lit "!")))
+                    (byte (choice (lit "a") (range 98 99)))])
+
+(define-recognizer negative-class
+                   root
+                   [(root (seq (many (seq (not (choice (lit "!") (lit "?")))
+                                          (any)))
+                               (lit "!")))])
+
+(define-recognizer positive-class
+                   root
+                   [(root (seq (some (seq (ahead (range 97 99)) (any)))
+                               (lit "!")))])
+
+(define-recognizer single-choice
+                   root
+                   [(root (choice (range 0 127) (range 128 255)))])
+
+(define-parser single-choice-tree
+               root
+               [(root (choice (range 0 127) (range 128 255)))])
+
+(define-recognizer predicate-choice
+                   root
+                   [(root (choice (seq (not (range 0 127)) (any))
+                                  (lit "a")
+                                  (lit "a")))])
+
+(deftest byte-class-runs-support-every-byte-and-preserve-cst-storage
+  (let [bytes (p/alloc-stack (array u8 256))
+        nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        (mut index) 0]
+    (loop (if (>= (load index) 256)
+              (break)
+              (do
+                (store! (p/index bytes (load index)) (cast u8 (load index)))
+                (set! index (+ (load index) 1)))))
+    (let [source (slice::new [u8] (p/cast (ptr u8) bytes) 256)
+          tree (all-bytes source nodes 1 32)
+          prefix (all-bytes-prefix source 100 32)]
+      (assert (.ok tree))
+      (assert (= (.count tree) 1))
+      (assert (= (.end (p/index nodes 0)) 256))
+      (assert (.ok prefix))
+      (assert (= (.consumed prefix) 256))
+      (assert (= (.count prefix) 0)))))
+
+(defn compare [(text (slice u8))] (-> i64)
+  (let [direct (direct-class text 0 32)
+        reference (referenced-class text 0 32)]
+    (assert (= (.ok direct) (.ok reference)))
+    (assert (= (.consumed direct) (.consumed reference)))
+    (assert (= (.offset direct) (.offset reference)))
+    (assert (= (.error direct) (.error reference))))
+  0)
+
+(deftest byte-class-runs-preserve-prefix-and-failure-diagnostics
+  (compare "abc!")
+  (compare "aabcc!tail")
+  (compare "")
+  (compare "!")
+  (compare "abc?")
+  (compare "abc")
+  (compare "z!"))
+
+(deftest byte-class-lookahead-composition-preserves-peg-semantics
+  (assert (.ok (negative-class "arbitrary text!tail" 0 32)))
+  (assert (not (.ok (negative-class "text?tail!" 0 32))))
+  (assert (.ok (positive-class "abcc!" 0 32)))
+  (assert (not (.ok (positive-class "abcd!" 0 32))))
+  (assert (not (.ok (positive-class "!" 0 32)))))
+
+(deftest standalone-byte-set-choices-consume-once-and-preserve-diagnostics
+  (let [byte (p/alloc-stack u8)
+        nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        source (slice::new [u8] byte 1)
+        (mut value) 0]
+    (loop (if (>= (load value) 256)
+              (break)
+              (do
+                (store! byte (cast u8 (load value)))
+                (let [prefix (single-choice source 0 1)
+                      tree (single-choice-tree source nodes 1 1)
+                      predicate (predicate-choice source 0 1)]
+                  (assert (.ok prefix))
+                  (assert (= (.consumed prefix) 1))
+                  (assert (.ok tree))
+                  (assert (= (.count tree) 1))
+                  (assert (= (.end (p/index nodes 0)) 1))
+                  (assert (= (.ok predicate)
+                             (or (>= (load value) 128) (= (load value) 97))))
+                  (if (not (.ok predicate))
+                      (assert (= (.offset predicate) 0))
+                      0))
+                (set! value (+ (load value) 1)))))
+    (assert (= (.error (single-choice source 1 1)) runtime/SYNTAX))
+    (assert (= (.offset (single-choice source 1 1)) 1))
+    (assert (= (.error (single-choice-tree source nodes 0 1)) runtime/CAPACITY))))
+
+(defn define-sparse-byte-set [(name Code)] (-> Code)
+  (let [ranges (p/code-list-new) (mut byte) 0]
+    (loop (if (>= (load byte) 256) (break)
+      (do (p/code-list-push! ranges `(range ~(load byte) ~(load byte)))
+          (set! byte (+ (load byte) 8)))))
+    (generator/define-parser name `root
+      `[(root (seq (lit "bitmap-") (ref bits)))
+        (bits (choice ~@(p/code-list-done ranges)))])))
+(define-sparse-byte-set sparse-byte-set)
+
+(deftest large-sparse-byte-classes-preserve-all-byte-values-and-farthest-offsets
+  (let [bytes (p/cast (ptr u8) (p/alloc-stack (array u8 8)))
+        nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 2)))
+        prefix "bitmap-" (mut index) 0 (mut byte) 0]
+    (loop (if (>= (load index) 7) (break)
+      (do (store! (p/index bytes (load index)) (get prefix (load index)))
+          (set! index (+ (load index) 1)))))
+    (loop (if (>= (load byte) 256) (break)
+      (do (store! (p/index bytes 7) (cast u8 (load byte)))
+          (let [result (sparse-byte-set (slice::new [u8] bytes 8) nodes 2 8)
+                expected (= (% (load byte) 8) 0)]
+            (assert (= (.ok result) expected))
+            (assert (= (.consumed result) (if expected 8 0)))
+            (assert (= (.offset result) (if expected 0 7)))
+            (assert (= (.count result) (if expected 2 0))))
+          (set! byte (+ (load byte) 1)))))))

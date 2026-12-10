@@ -1,0 +1,182 @@
+(module experiments.parser-generator.fold-until-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+
+(defstruct Output [(count i64) (limit i64) (error (ptr i64))])
+(defn record! [(out (ptr Output)) (value i64)] (-> i64)
+  (if (>= (.count out) (.limit out))
+      (store! (.error out) 9)
+      (set! (.count out) (+ (.count out) 1)))
+  value)
+
+;; Test output policy: constructors are storage operations without input access.
+(defn lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+      (let [items (p/code-list-new) (mut index) 0]
+        (if (and (p/code-list? code) (> (len code) 0)
+                 (sequence/symbol? (get code 0) "output"))
+            (store! index 1) 0)
+        (loop (if (>= (load index) (len code)) (break)
+          (do (p/code-list-push! items (lower (get code (load index))))
+              (set! index (+ (load index) 1)))))
+        (let [result (p/code-list-done items)]
+          (if (p/code-vector? code) `[~@result] result)))
+      code))
+
+(defn define-rule [(name Code) (steps Code) (references Code)] (-> Code)
+  (let [parser (p/fresh-identifier "parser") out (p/fresh-identifier "out")]
+    `(defn ~name [(~parser (ptr cursor/Cursor)) (~out (ptr Output))] (-> i64)
+       ~(lower (sequence/compile-bound steps `[(out ~out)] references parser
+          `cursor/position `cursor/expect!
+          (sequence/CursorOperations :position `cursor/position :expect `cursor/expect!
+            :peek `(unavailable) :source `(unavailable) :report `(unavailable)
+            :eof `(unavailable) :commit `(unavailable))
+          `(= (.error ~parser) 0) `(do (cursor/fail! ~parser) -1))))))
+
+(define-rule counted
+  [(fold-until count 0 (= count 3)
+     [(expect 97) (bind emitted (construct record! out count))
+      (finish (add count 1))])
+   (finish count)] [])
+
+(define-rule zero-turns
+  [(fold-until count 7 (= count 7)
+     [(expect 97) (bind forbidden (construct record! out 0)) (finish 8)])
+   (finish count)] [])
+
+(define-rule stalled
+  [(fold-until count 0 (= count 1) [(finish 1)])
+   (bind forbidden (construct record! out 0)) (finish count)] [])
+
+(defn backwards [(parser (ptr cursor/Cursor))] (-> i64)
+  (set! (.position parser) (- (.position parser) 1))
+  1)
+(define-rule backwards-fold
+  [(fold-until count 0 (= count 1)
+     [(bind bad (call back)) (finish bad)])
+   (bind forbidden (construct record! out 0)) (finish count)]
+  [(back backwards 0)])
+
+(define-rule nested
+  [(fold-until outer 0 (= outer 2)
+     [(fold-until inner 0 (= inner 2) [(expect 98) (finish (add inner 1))])
+      (expect 97) (finish (add outer 1))])
+   (finish outer)] [])
+
+(defn accumulated-span [(end i64)] (-> tokenizer/Token)
+  (tokenizer/Token :kind 1 :start 0 :end end :flags (cast u64 0)))
+(define-rule token-fold
+  [(bind initial (construct accumulated-span 0))
+   (fold-until span initial (= (token-end span) 3)
+     [(expect 97)
+      (bind next (construct accumulated-span (add (token-end span) 1)))
+      (finish next)])
+   (finish (token-end span))] [])
+
+(defn initialize! [(parser (ptr cursor/Cursor)) (out (ptr Output))
+                   (text (slice u8)) (position i64) (limit i64)] (-> i64)
+  (store! parser (cursor/Cursor :source text :position position :error 0 :offset 0))
+  (store! out (Output :count 0 :limit limit :error (field parser error)))
+  0)
+
+(deftest typed-fold-stops-on-its-accumulator-and-preserves-following-input
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aaaz" 0 8)
+    (assert (= (counted parser out) 3))
+    (assert (= (.position parser) 3)) (assert (= (.count out) 3))
+    (assert (= (.error parser) 0))))
+
+(deftest scalar-stop-can-finish-without-evaluating-the-body-or-requiring-eof
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "" 0 0)
+    (assert (= (zero-turns parser out) 7))
+    (assert (= (.position parser) 0)) (assert (= (.count out) 0))
+    (assert (= (.error parser) 0))))
+
+(deftest eof-before-the-scalar-stop-is-a-child-failure
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aa" 0 8)
+    (assert (= (counted parser out) -1))
+    (assert (= (.position parser) 2)) (assert (= (.count out) 2))
+    (assert (= (.offset parser) 2)) (assert (= (.error parser) cursor/SYNTAX))))
+
+(deftest output-resource-failure-stops-the-fold-without-further-input
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aaa" 0 1)
+    (assert (= (counted parser out) -1))
+    (assert (= (.position parser) 2)) (assert (= (.count out) 1))
+    (assert (= (.error parser) 9))))
+
+(deftest completed-stop-cannot-hide-zero-or-backward-progress
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "a" 0 8)
+    (assert (= (stalled parser out) -1))
+    (assert (= (.count out) 0)) (assert (= (.error parser) cursor/SYNTAX))
+    (initialize! parser out "aa" 1 8)
+    (assert (= (backwards-fold parser out) -1))
+    (assert (= (.position parser) 0)) (assert (= (.count out) 0))
+    (assert (= (.error parser) cursor/SYNTAX))))
+
+(deftest nested-folds-have-independent-typed-accumulators
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "bbabba!" 0 8)
+    (assert (= (nested parser out) 2))
+    (assert (= (.position parser) 6)) (assert (= (.error parser) 0))))
+
+(deftest fold-accumulators-can-be-typed-token-attributes
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aaa!" 0 8)
+    (assert (= (token-fold parser out) 3))
+    (assert (= (.position parser) 3)) (assert (= (.error parser) 0))))
+
+(deftest unhealthy-entry-does-not-enter-fold-or-construct-results
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aaa" 0 8)
+    (set! (.error parser) 9)
+    (assert (= (counted parser out) -1))
+    (assert (= (.position parser) 0)) (assert (= (.count out) 0))
+    (assert (= (.error parser) 9))))
+
+(defstruct Totals [(sum i64)])
+(defstruct Progress [(count i64) (totals Totals)])
+(defn progress [(count i64) (sum i64)] (-> Progress)
+  (Progress :count count :totals (load (Totals :sum sum))))
+(defn next-progress [(previous Progress)] (-> Progress)
+  (progress (+ (.count previous) 1) (+ (.sum (.totals previous)) (.count previous))))
+
+(define-rule record-fold
+  [(bind initial (construct progress 0 0))
+   (fold-until current initial (= (field current count) 3)
+     [(expect 97)
+      (bind emitted (construct record! out (field current count)))
+      (bind next (construct next-progress current))
+      (finish next)])
+   (finish (field (field current totals) sum))] [])
+(define-rule record-zero-fold
+  [(bind initial (construct progress 0 7))
+   (fold-until current initial (= (field current count) 0)
+     [(expect 97) (bind forbidden (construct record! out 0)) (finish current)])
+   (finish (field (field current totals) sum))] [])
+
+(deftest named-record-attributes-support-typed-folds-and-nested-projection
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aaa!" 0 8)
+    (assert (= (record-fold parser out) 3))
+    (assert (= (.position parser) 3)) (assert (= (.count out) 3))
+    (assert (= (.error parser) 0))))
+
+(deftest named-record-stop-is-pure-and-can-complete-without-input
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "" 0 8)
+    (assert (= (record-zero-fold parser out) 7))
+    (assert (= (.position parser) 0)) (assert (= (.count out) 0))
+    (assert (= (.error parser) 0))))
+
+(deftest failed-child-does-not-update-record-accumulator-or-construct-afterward
+  (let [parser (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (initialize! parser out "aa!" 0 8)
+    (assert (= (record-fold parser out) -1))
+    (assert (= (.position parser) 2)) (assert (= (.count out) 2))
+    (assert (= (.error parser) cursor/SYNTAX))))

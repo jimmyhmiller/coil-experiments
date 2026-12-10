@@ -1,0 +1,119 @@
+(module experiments.react-hir-frontend.name-values-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.name-scope" :as names)
+(import "experiments.react-hir-frontend.name-values" :as values)
+
+(defn decode-equals [(text (slice u8)) (expected (slice u8))] (-> i64)
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry text)
+    (let [key (values/canonical! context 0 (len text))]
+      (assert (= (values/error context) names/OK))
+      (assert (names/equal-key? key expected))
+      (values/free (data key)))
+    (values/destroy! context)
+    (values/destroy! context)
+    (assert (= (values/error context) names/ARGUMENT)))
+  0)
+
+(defn invalid-escape [(text (slice u8))] (-> i64)
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry text)
+    (let [key (values/canonical! context 0 (len text))]
+      (assert (= (values/error context) names/ARGUMENT))
+      (assert (= (len key) 0)))
+    (values/destroy! context))
+  0)
+
+(deftest canonical-name-values-decode-escapes-across-all-utf8-widths
+  (decode-equals "plainπ𐐀" "plainπ𐐀")
+  (decode-equals "\\u0061\\u{3c0}\\u{1f600}" "aπ😀")
+  (decode-equals "\\u007f\\u0080\\u07ff\\u0800\\uffff\\u{10000}\\u{10ffff}"
+                 "߿ࠀ￿𐀀􏿿")
+  (decode-equals "\\u{000000000000000000000000000000000000000061}" "a"))
+
+(deftest canonical-name-value-failures-free-temporary-storage
+  (invalid-escape "") (invalid-escape "\\") (invalid-escape "\\u")
+  (invalid-escape "\\u12") (invalid-escape "\\u12x0")
+  (invalid-escape "\\u{}") (invalid-escape "\\u{61")
+  (invalid-escape "\\u{110000}") (invalid-escape "\\uD800")
+  (invalid-escape "\\u{FFFFFFFFFFFFFFFFFFFFFFFF}") (invalid-escape "\\x61"))
+
+(deftest canonical-values-respect-nonzero-bounded-source-spans
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry "!!\\u0061??")
+    (let [key (values/canonical! context 2 8)]
+      (assert (= (values/error context) names/OK))
+      (assert (names/equal-key? key "a")) (values/free (data key)))
+    (let [key (values/canonical! context 2 7)]
+      (assert (= (values/error context) names/ARGUMENT))
+      (assert (= (values/offset context) 2)) (assert (= (len key) 0)))
+    (values/destroy! context)))
+
+(deftest name-storage-resolves-forward-escaped-and-raw-names-identically
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)
+        text "x\\u0078π\\u{3c0}"]
+    (values/initialize! context registry text)
+    (let [parent (values/enter! context 0)]
+      (values/add! context (cast u64 42) 1 7 1 (cast u64 0) (cast u64 0) true)
+      (values/add! context (cast u64 42) 9 16 9 (cast u64 0) (cast u64 0) true)
+      (values/add! context (cast u64 42) 0 1 0 (cast u64 0) (cast u64 0) false)
+      (values/add! context (cast u64 42) 7 9 7 (cast u64 0) (cast u64 0) false)
+      (values/leave! context parent))
+    (values/validate! context)
+    (assert (= (values/error context) names/OK))
+    (assert (= (.declaration-count registry) 2)) (assert (= (.reference-count registry) 2))
+    (values/destroy! context)))
+
+(deftest semantic-storage-keeps-enclosing-and-outside-references-distinct
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry "x")
+    (let [outer-parent (values/enter! context 0)]
+      (let [inner-parent (values/enter! context 0)]
+        (values/add! context (cast u64 9) 0 1 0 (cast u64 0) (cast u64 0) true)
+        (values/leave! context inner-parent))
+      (values/add! context (cast u64 9) 0 1 0 (cast u64 0) (cast u64 0) false)
+      (values/leave! context outer-parent))
+    (values/validate! context)
+    (assert (= (values/error context) names/OK))
+    (values/add! context (cast u64 9) 0 1 0 (cast u64 0) (cast u64 0) true)
+    (values/validate! context)
+    (assert (= (values/error context) names/UNBOUND))
+    (values/destroy! context)))
+
+(deftest semantic-storage-grows-without-a-fixed-reference-count-limit
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)
+        (mut index) 0]
+    (values/initialize! context registry "x")
+    (let [parent (values/enter! context 0)]
+      (loop (if (>= (load index) 1024) (break)
+        (do (values/add! context (cast u64 17) 0 1 0 (cast u64 0) (cast u64 0) true)
+            (set! index (+ (load index) 1)))))
+      (values/add! context (cast u64 17) 0 1 0 (cast u64 0) (cast u64 0) false)
+      (values/leave! context parent))
+    (values/validate! context)
+    (assert (= (values/error context) names/OK))
+    (assert (= (.reference-count registry) 1024))
+    (values/destroy! context)))
+
+(deftest namespace-policies-are-data-and-all-owned-keys-are-cleaned-up
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry "closed")
+    (values/forbid! context (cast u64 33) "closed")
+    (let [parent (values/enter! context 0)]
+      (values/add! context (cast u64 33) 0 6 0 (cast u64 0) (cast u64 0) false)
+      (values/leave! context parent))
+    (values/validate! context)
+    (assert (= (values/error context) names/RESERVED))
+    (values/destroy! context)))
+
+(deftest semantic-storage-rejects-size-overflow-before-allocation
+  (let [context (p/alloc-stack values/Context) registry (p/alloc-stack names/Registry)]
+    (values/initialize! context registry "x")
+    (let [memory (values/grow context (p/cast (ptr names/Scope) 0)
+                   (field registry scope-capacity) 9223372036854775807 5)]
+      (assert (= (p/cast i64 memory) 0)))
+    (assert (= (values/error context) names/CAPACITY))
+    (assert (= (values/offset context) 5))
+    (values/forbid! context (cast u64 1) "ignored")
+    (assert (= (.policy-count registry) 0))
+    (values/destroy! context)))

@@ -1,0 +1,1887 @@
+(module experiments.parser-generator.generator)
+(import "coil.primitive" :as p)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.alloc" :use [malloc-allocator])
+(import "experiments.parser-generator.runtime" :as runtime)
+(import "experiments.parser-generator.byte-simd" :as byte-simd)
+(import "coil.simd" :as simd)
+
+;; This module knows only PEG operators. It imports no language specification,
+;; scanner, AST, output backend, or user recognition callback.
+(defn* symbol? [(value Code) (text (slice u8))] (-> bool)
+  (and (p/code-sym? value) (= (p/code-sym value) text)))
+
+(defn* reject [(at Code) (message (slice u8))] (-> i64)
+  (p/report at message)
+  0)
+
+(defn* rule-index [(rules Code) (name Code)] (-> i64)
+  (let* [(mut index) 0
+        (mut found) -1]
+    (loop (if (>= (load index) (len rules))
+              (break)
+              (do
+                (if (= (p/code-sym (get (get rules (load index)) 0))
+                       (p/code-sym name))
+                    (store! found (load index))
+                    0)
+                (set! index (+ (load index) 1)))))
+    (load found)))
+
+(defn* function-name [(parser Code) (rule Code)] (-> Code)
+  (p/datum->syntax parser (p/code-str parser "--" rule)))
+
+;; Private compilation context, never a source grammar operator. Recognition
+;; calls carry their depth/limit as values; caller-visible State.depth stays at
+;; its entry value, just as it does after a balanced enter/leave traversal.
+(defn* recognition-context? [(parser Code)] (-> bool)
+  (and (p/code-list? parser) (= (len parser) 4)
+       (symbol? (get parser 0) "recognition-depth")))
+(defn* run-context? [(parser Code)] (-> bool)
+  (and (p/code-list? parser) (or (= (len parser) 3) (= (len parser) 4)) (symbol? (get parser 0) "byte-run-context")))
+(defn* base-context [(parser Code)] (-> Code)
+  (if (run-context? parser) (get parser 2) parser))
+(defn* compile-rule-call [(parser Code) (rule Code) (state Code)] (-> Code)
+  (let* [base (base-context parser)]
+    (if (recognition-context? base)
+      `(~(function-name (get base 1) rule) ~state ~(get base 2) ~(get base 3))
+      `(~(function-name base rule) ~state))))
+(defn* compile-recognition-mismatch [(parser Code) (state Code) (start Code)] (-> Code)
+  (let* [base (base-context parser)]
+  (if (recognition-context? base)
+    `(if (>= ~(get base 2) ~(get base 3))
+       (do (set! (.farthest ~state) ~start) (set! (.fatal ~state) experiments.parser-generator.runtime.DEPTH) false)
+       (experiments.parser-generator.runtime.failed! ~state))
+    `(if (experiments.parser-generator.runtime.enter-recognition! ~state)
+       (experiments.parser-generator.runtime.leave-recognition! ~state ~start (experiments.parser-generator.runtime.failed! ~state)) false))))
+
+(defn* rule-constant [(parser Code) (rule Code)] (-> Code)
+  (p/datum->syntax parser (p/code-str parser "-rule-" rule)))
+
+(defn* validate-expression [(expression Code) (rules Code)] (-> i64)
+  (if (not (and (p/code-list? expression)
+                (> (len expression) 0)
+                (p/code-sym? (get expression 0))))
+      (reject expression "grammar expression must be an operator list")
+      (let* [op (get expression 0)
+            n (len expression)]
+        (cond (symbol? op "lit")
+                (if (and (= n 2) (p/code-string? (get expression 1)))
+                    1
+                    (reject expression "lit expects a string"))
+              (symbol? op "utf8-range")
+                (if (and (= n 3)
+                         (p/code-int? (get expression 1))
+                         (p/code-int? (get expression 2))
+                         (scalar-bound? (p/code-int (get expression 1)))
+                         (scalar-bound? (p/code-int (get expression 2)))
+                         (<= (p/code-int (get expression 1))
+                             (p/code-int (get expression 2))))
+                    1
+                    (reject expression
+                            "utf8-range expects ordered Unicode scalar bounds in [0,1114111]"))
+              (symbol? op "range")
+                (if (and (= n 3)
+                         (p/code-int? (get expression 1))
+                         (p/code-int? (get expression 2))
+                         (>= (p/code-int (get expression 1)) 0)
+                         (<= (p/code-int (get expression 2)) 255)
+                         (<= (p/code-int (get expression 1))
+                             (p/code-int (get expression 2))))
+                    1
+                    (reject expression
+                            "range expects ordered byte bounds in [0,255]"))
+              (or (symbol? op "any") (symbol? op "end"))
+                (if (= n 1) 1 (reject expression "any/end take no operands"))
+              (symbol? op "ref")
+                (if (and (= n 2) (p/code-sym? (get expression 1)))
+                    (if (>= (rule-index rules (get expression 1)) 0)
+                        1
+                        (reject expression "undefined grammar rule"))
+                    (reject expression "ref expects a rule name"))
+              (or (symbol? op "seq")
+                  (symbol? op "choice")
+                  (symbol? op "many")
+                  (symbol? op "some")
+                  (symbol? op "opt")
+                  (symbol? op "not")
+                  (symbol? op "ahead"))
+                (cond (and (symbol? op "choice") (< n 2))
+                        (reject expression "choice needs an alternative")
+                      (and (not (or (symbol? op "seq") (symbol? op "choice")))
+                           (!= n 2))
+                        (reject expression
+                                "unary grammar operator needs one operand")
+                      :else
+                        (let* [(mut index) 1
+                              (mut valid) 1]
+                          (loop (if (or (>= (load index) n) (= (load valid) 0))
+                                    (break)
+                                    (do
+                                      (store! valid
+                                              (validate-expression (get expression
+                                                                        (load index))
+                                                                   rules))
+                                      (set! index (+ (load index) 1)))))
+                          (load valid)))
+              :else (reject expression "unknown grammar operator")))))
+
+;; Reporting a diagnostic does not authorize later phases to index malformed
+;; Code. Gate every analysis and emission phase on successful validation.
+(defn* validate-rule-set [(rules Code) (start Code)] (-> bool)
+  (let* [(mut valid) true
+        (mut index) 0]
+    (loop (if (or (>= (load index) (len rules)) (not (load valid)))
+              (break)
+              (let* [rule (get rules (load index))]
+                (if (not (and (p/code-list? rule)
+                              (= (len rule) 2)
+                              (p/code-sym? (get rule 0))))
+                    (do
+                      (reject rule "rule expects (NAME EXPRESSION)")
+                      (store! valid false))
+                    (let* [(mut previous) 0]
+                      (loop (if (or (>= (load previous) (load index))
+                                    (not (load valid)))
+                                (break)
+                                (do
+                                  (if (= (p/code-sym (get (get rules
+                                                               (load previous))
+                                                          0))
+                                         (p/code-sym (get rule 0)))
+                                      (do
+                                        (reject rule "duplicate grammar rule")
+                                        (store! valid false))
+                                      0)
+                                  (set! previous (+ (load previous) 1)))))))
+                (set! index (+ (load index) 1)))))
+    (if (and (load valid) (< (rule-index rules start) 0))
+        (do (reject start "undefined start rule") (store! valid false))
+        0)
+    (store! index 0)
+    (loop (if (or (>= (load index) (len rules)) (not (load valid)))
+              (break)
+              (do
+                (store! valid
+                        (!= (validate-expression (get (get rules (load index))
+                                                      1)
+                                                 rules)
+                            0))
+                (set! index (+ (load index) 1)))))
+    (load valid)))
+
+;; Link closed rule sets without leaking their local helper names. Scoping
+;; rewrites only rule definitions and ref operands; literal text and PEG
+;; operators keep their meaning. The final composed grammar is still validated
+;; by define-parser/define-recognizer/define-lexer.
+(defn* scoped-name [(scope Code) (name Code)] (-> Code)
+  (p/datum->syntax scope (p/code-str scope "--" name)))
+
+(defn* scope-expression [(scope Code) (expression Code)] (-> Code)
+  (let* [op (get expression 0)]
+    (cond (symbol? op "ref")
+            `(ref ~(scoped-name scope (get expression 1)))
+          (or (symbol? op "seq") (symbol? op "choice")
+              (symbol? op "many") (symbol? op "some")
+              (symbol? op "opt") (symbol? op "not")
+              (symbol? op "ahead"))
+            (let* [children (p/code-list-new) (mut index) 1]
+              (loop (if (>= (load index) (len expression))
+                        (break)
+                        (do
+                          (p/code-list-push! children
+                            (scope-expression scope (get expression (load index))))
+                          (set! index (+ (load index) 1)))))
+              `(~op ~@(p/code-list-done children)))
+          :else expression)))
+
+(defn* scope-rules [(scope Code) (rules Code)] (-> Code)
+  (if (not (and (p/code-sym? scope)
+                (p/code-vector? rules) (> (len rules) 0)
+                (p/code-list? (get rules 0)) (= (len (get rules 0)) 2)
+                (p/code-sym? (get (get rules 0) 0))))
+      (do (reject scope "scope-rules expects a symbolic scope and nonempty rule vector") `[])
+      (if (not (validate-rule-set rules (get (get rules 0) 0)))
+          `[]
+          (let* [result (p/code-list-new) (mut index) 0]
+            (loop (if (>= (load index) (len rules))
+                      (break)
+                      (let* [rule (get rules (load index))]
+                        (p/code-list-push! result
+                          `(~(scoped-name scope (get rule 0))
+                            ~(scope-expression scope (get rule 1))))
+                        (set! index (+ (load index) 1)))))
+            `[~@(p/code-list-done result)]))))
+
+;; Fixed-point nullability, followed by the graph of calls reachable before
+;; consuming a byte. Predicates are conservatively nullable, including not.
+(defn* nullable? [(expression Code) (rules Code) (flags Code)] (-> bool)
+  (let* [op (get expression 0)]
+    (cond (symbol? op "lit") (= (len (p/code-str (get expression 1))) 0)
+          (symbol? op "ref")
+            (= (p/code-int (get flags (rule-index rules (get expression 1)))) 1)
+          (or (symbol? op "end")
+              (symbol? op "opt")
+              (symbol? op "many")
+              (symbol? op "not")
+              (symbol? op "ahead"))
+            true
+          (symbol? op "some") (nullable? (get expression 1) rules flags)
+          (or (symbol? op "seq") (symbol? op "choice"))
+            (let* [sequence (symbol? op "seq")
+                  (mut answer) (symbol? op "seq")
+                  (mut i) 1]
+              (loop (if (>= (load i) (len expression))
+                        (break)
+                        (do
+                          (let* [child
+                                  (nullable? (get expression (load i))
+                                             rules
+                                             flags)]
+                            (if sequence
+                                (store! answer (and (load answer) child))
+                                (store! answer (or (load answer) child))))
+                          (set! i (+ (load i) 1)))))
+              (load answer))
+          :else false)))
+
+(defn* same-rule-flags? [(before Code) (after Code)] (-> bool)
+  (let* [(mut equal) true (mut i) 0]
+    (loop (if (or (>= (load i) (len before)) (not (load equal))) (break)
+      (do (if (!= (p/code-int (get before (load i))) (p/code-int (get after (load i))))
+            (set! equal false) 0)
+          (set! i (+ (load i) 1)))))
+    (load equal)))
+
+(defn* nullable-flags [(rules Code)] (-> Code)
+  (let* [(mut flags) `[]
+        (mut round) 0]
+    (let* [initial (p/code-list-new)
+          (mut i) 0]
+      (loop (if (>= (load i) (len rules))
+                (break)
+                (do (p/code-list-push! initial `0) (set! i (+ (load i) 1)))))
+      (store! flags `[~@(p/code-list-done initial)]))
+    (loop (if (> (load round) (len rules))
+              (break)
+              (let* [next (p/code-list-new)
+                    (mut i) 0]
+                (loop (if (>= (load i) (len rules))
+                          (break)
+                          (do
+                            (p/code-list-push! next
+                                               (if (nullable? (get (get rules
+                                                                        (load i))
+                                                                   1)
+                                                              rules
+                                                              (load flags))
+                                                   `1
+                                                   `0))
+                            (set! i (+ (load i) 1)))))
+                (let* [updated `[~@(p/code-list-done next)]
+                      stable (same-rule-flags? (load flags) updated)]
+                  (store! flags updated)
+                  (if stable (break) 0))
+                (set! round (+ (load round) 1)))))
+    (load flags)))
+
+;; Resolve the graph of calls reachable before consuming a byte. Topological
+;; fixed-point analysis visits each rule body a bounded number of times; shared
+;; DAGs must not cause exponential traversal of all possible call paths.
+(defn* left-resolved? [(expression Code)
+                      (rules Code)
+                      (nullable Code)
+                      (resolved Code)] (-> bool)
+  (let* [op (get expression 0)]
+    (if (symbol? op "ref")
+        (= (p/code-int (get resolved (rule-index rules (get expression 1)))) 1)
+        (let* [(mut index) 1
+              (mut safe) true
+              (mut leading) true]
+          (loop (if (or (>= (load index) (len expression))
+                        (not (load safe))
+                        (not (load leading)))
+                    (break)
+                    (let* [child (get expression (load index))]
+                      (if (p/code-list? child)
+                          (do
+                            (store! safe
+                                    (left-resolved? child
+                                                    rules
+                                                    nullable
+                                                    resolved))
+                            (if (symbol? op "seq")
+                                (store! leading
+                                        (nullable? child rules nullable))
+                                0))
+                          0)
+                      (set! index (+ (load index) 1)))))
+          (load safe)))))
+
+(defn* zero-rule-flags [(rules Code)] (-> Code)
+  (let* [values (p/code-list-new)
+        (mut index) 0]
+    (loop (if (>= (load index) (len rules))
+              (break)
+              (do (p/code-list-push! values `0) (set! index (+ (load index) 1)))))
+    `[~@(p/code-list-done values)]))
+
+(defn* left-resolved-flags [(rules Code) (nullable Code)] (-> Code)
+  (let* [(mut flags) (zero-rule-flags rules)
+        (mut round) 0]
+    (loop (if (> (load round) (len rules))
+              (break)
+              (let* [next (p/code-list-new)
+                    (mut index) 0]
+                (loop (if (>= (load index) (len rules))
+                          (break)
+                          (do
+                            (p/code-list-push! next
+                                               (if (left-resolved? (get (get rules
+                                                                             (load index))
+                                                                        1)
+                                                                   rules
+                                                                   nullable
+                                                                   (load flags))
+                                                   `1
+                                                   `0))
+                            (set! index (+ (load index) 1)))))
+                (let* [updated `[~@(p/code-list-done next)]
+                      stable (same-rule-flags? (load flags) updated)]
+                  (store! flags updated)
+                  (if stable (break) 0))
+                (set! round (+ (load round) 1)))))
+    (load flags)))
+
+(defn* check-repetitions [(expression Code) (rules Code) (flags Code)] (-> i64)
+  (let* [op (get expression 0)]
+    (if (and (or (symbol? op "many") (symbol? op "some"))
+             (nullable? (get expression 1) rules flags))
+        (reject expression
+                "repetition operand can succeed without consuming input")
+        0)
+    (if (or (symbol? op "seq")
+            (symbol? op "choice")
+            (symbol? op "many")
+            (symbol? op "some")
+            (symbol? op "opt")
+            (symbol? op "not")
+            (symbol? op "ahead"))
+        (let* [(mut i) 1]
+          (loop (if (>= (load i) (len expression))
+                    (break)
+                    (do
+                      (check-repetitions (get expression (load i)) rules flags)
+                      (set! i (+ (load i) 1)))))
+          0)
+        0)))
+
+;; Every compound expression is transactional for cursor and syntax nodes.
+;; Farthest failure and resource exhaustion survive rollback. Lookahead also
+;; rolls back speculative failure diagnostics.
+(defn* compile-chain-range [(expression Code)
+                           (begin i64)
+                           (end i64)
+                           (parser Code)
+                           (state Code)
+                           (sequence bool)] (-> Code)
+  (if (>= begin end)
+      (if sequence `true `false)
+      (if (= (- end begin) 1)
+          (compile-expression (get expression begin) parser state)
+          (let* [middle (+ begin (/ (- end begin) 2))
+                first (compile-chain-range expression begin middle parser state sequence)
+                rest (compile-chain-range expression middle end parser state sequence)]
+            (if sequence
+                `(and ~first ~rest)
+                `(or ~first (and (= (.fatal ~state) experiments.parser-generator.runtime.OK) ~rest)))))))
+
+;; Preserve left-to-right short circuiting while bounding generated expression
+;; depth logarithmically. Large ordinary grammars must not depend on the host
+;; compiler accepting a linear nest of thousands of boolean operations.
+(defn* compile-chain [(expression Code)
+                     (index i64)
+                     (parser Code)
+                     (state Code)
+                     (sequence bool)] (-> Code)
+  (compile-chain-range expression index (len expression) parser state sequence))
+
+;; A proven one-byte expression has no rule calls/captures and no partial
+;; matches. Repeating it can use one byte-set loop with the same PEG result,
+;; node count and farthest-failure position in either output policy.
+(defn* byte-class? [(expression Code)] (-> bool)
+  (let* [op (get expression 0)]
+    (cond (or (symbol? op "range") (symbol? op "any")) true
+          (symbol? op "lit") (= (len (p/code-str (get expression 1))) 1)
+          (symbol? op "choice")
+            (let* [(mut valid) true
+                  (mut index) 1]
+              (loop (if (or (>= (load index) (len expression))
+                            (not (load valid)))
+                        (break)
+                        (do
+                          (store! valid
+                                  (byte-class? (get expression (load index))))
+                          (set! index (+ (load index) 1)))))
+              (load valid))
+          (and (symbol? op "seq") (= (len expression) 3))
+            (let* [predicate (get expression 1)
+                  consuming (get expression 2)]
+              (and (= (len predicate) 2)
+                   (or (symbol? (get predicate 0) "not")
+                       (symbol? (get predicate 0) "ahead"))
+                   (= (len consuming) 1)
+                   (symbol? (get consuming 0) "any")
+                   (byte-class? (get predicate 1))))
+          :else false)))
+
+(defn* byte-class-test [(expression Code) (byte Code)] (-> Code)
+  (let* [op (get expression 0)]
+    (cond (symbol? op "range")
+            `(and (>= ~byte (cast u8 ~(get expression 1)))
+                  (<= ~byte (cast u8 ~(get expression 2))))
+          (symbol? op "any") `true
+          (symbol? op "lit")
+            `(= ~byte
+                (cast u8 ~(cast i64 (get (p/code-str (get expression 1)) 0))))
+          (symbol? op "choice")
+            (if (> (len expression) 4)
+              (compile-byte-set-test expression byte)
+              (let* [terms (p/code-list-new)
+                  (mut index) 1]
+              (loop (if (>= (load index) (len expression))
+                        (break)
+                        (do
+                          (p/code-list-push! terms
+                                             (byte-class-test (get expression
+                                                                   (load index))
+                                                              byte))
+                          (set! index (+ (load index) 1)))))
+              `(or false ~@(p/code-list-done terms))))
+          :else
+            (let* [predicate (get expression 1)
+                  test (byte-class-test (get predicate 1) byte)]
+              (if (symbol? (get predicate 0) "not") `(not ~test) test)))))
+
+(defn* compile-byte-run [(expression Code) (state Code) (one-or-more bool)]
+  (-> Code)
+  (let* [start (p/fresh-identifier "run-start")
+        at (p/fresh-identifier "run-at")
+        byte (p/fresh-identifier "run-byte")]
+    `(if (!= (.fatal ~state) experiments.parser-generator.runtime.OK)
+         false
+         (let* [~start (.position ~state)
+               (mut ~at) (.position ~state)]
+           (loop (if (>= (load ~at) (len (.source ~state)))
+                     (break)
+                     (let* [~byte (get (.source ~state) (load ~at))]
+                       (if ~(byte-class-test expression byte)
+                           (set! ~at (+ (load ~at) 1))
+                           (break)))))
+           (set! (.position ~state) (load ~at))
+           (experiments.parser-generator.runtime.failed! ~state)
+           ~(if one-or-more `(> (load ~at) ~start) `true)))))
+
+(defn* byte-class-key [(expression Code)] (-> Code)
+  (let* [members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))]
+    (clear-membership! members) (add-class-membership! expression members)
+    (byte-simd/key members)))
+(defn* constant-byte-class [(key Code)] (-> i64)
+  (let* [bytes (p/code-str key) (mut empty) true (mut full) true (mut i) 0]
+    (loop (if (>= (load i) (len bytes)) (break)
+      (do (if (!= (get bytes (load i)) (cast u8 0)) (set! empty false) 0)
+          (if (!= (get bytes (load i)) (cast u8 255)) (set! full false) 0)
+          (set! i (+ (load i) 1)))))
+    (if (load empty) 0 (if (load full) 1 -1))))
+(defn* lookup-run [(pool Code) (expression Code)] (-> Code)
+  (let* [key (p/code-str (byte-class-key expression)) (mut i) 0 (mut found) `unavailable]
+    (loop (if (>= (load i) (len pool)) (break)
+      (do (if (= (p/code-str (get (get pool (load i)) 0)) key)
+            (set! found (get (get pool (load i)) 1)) 0)
+          (set! i (+ (load i) 1))))) (load found)))
+;; Pool entries retain set data, while names are shared by predicate shape.
+(defn* collect-runs! [(expression Code) (pool (ptr (ArrayList Code))) (rules Code)] (-> i64)
+  (let* [op (get expression 0)]
+    (if (and (> (len rules) 0) (or (symbol? op "many") (symbol? op "some")) (not (byte-class? (get expression 1))))
+      (let [plan (mixed-repeat-plan (get expression 1) rules)]
+        (if (> (len plan) 0) (collect-runs! `(many ~(get plan 0)) pool rules) 0)) 0)
+    (if (and (or (symbol? op "many") (symbol? op "some")) (byte-class? (get expression 1)))
+      (let* [key (byte-class-key (get expression 1)) (mut i) 0 (mut found) false]
+        (loop (if (>= (load i) (len (load pool))) (break)
+          (do (if (= (p/code-str (get (get (load pool) (load i)) 0)) (p/code-str key)) (set! found true) 0)
+              (set! i (+ (load i) 1)))))
+        (if (and (not (load found)) (< (constant-byte-class key) 0))
+          (let* [members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))]
+            (clear-membership! members) (add-class-membership! (get expression 1) members)
+            (let* [info (byte-simd/descriptor members) mode (p/code-int (get info 0))
+                   count (p/code-int (get info 1)) (mut run) (p/fresh-identifier "byte-run")
+                   (mut predicate) (p/fresh-identifier "byte-predicate")
+                   (mut new-run) 1 (mut new-predicate) 1 data (get info 2)]
+              (set! i 0)
+              (loop (if (>= (load i) (len (load pool))) (break)
+                (let* [entry (get (load pool) (load i)) previous-mode (p/code-int (get entry 3))
+                       previous-count (p/code-int (get entry 4))]
+                  (if (and (= mode previous-mode) (= count previous-count))
+                    (do (set! run (get (get entry 1) 0)) (set! new-run 0)) 0)
+                  (if (or (and (= mode 0) (= previous-mode 0) (= count previous-count))
+                          (and (> mode 0) (> previous-mode 0)))
+                    (do (set! predicate (get (get entry 1) 1)) (set! new-predicate 0)) 0)
+                  (set! i (+ (load i) 1)))))
+              (push! pool `[~key [~(load run) ~(load predicate) ~data] ~(get expression 1)
+                            ~mode ~count ~(get info 2) ~(load new-run) ~(load new-predicate)]))) 0))
+      (let* [(mut i) 1]
+        (loop (if (>= (load i) (len expression)) (break)
+          (do (if (p/code-list? (get expression (load i))) (collect-runs! (get expression (load i)) pool rules) 0)
+              (set! i (+ (load i) 1)))))))) 0)
+;; Stage a fixed scalar prefix as immutable expressions. No runtime prefix
+;; counter, mutable cursor, single-iteration loop, or break machinery remains.
+(defn* compile-scalar-prefix [(expression Code) (source Code) (length Code)
+                              (at Code) (remaining i64) (kernel Code)] (-> Code)
+  (if (= remaining 0)
+    `(if (< ~at ~length) (~(get kernel 0) ~source ~at (data ~(get kernel 2))) ~at)
+    (let* [byte (p/fresh-identifier "prefix-byte") next (p/fresh-identifier "prefix-next")]
+      `(if (< ~at ~length)
+        (let* [~byte (get ~source ~at)]
+          (if (~(get kernel 1) (data ~(get kernel 2)) ~byte)
+            (let* [~next (+ ~at 1)]
+              ~(compile-scalar-prefix expression source length next (- remaining 1) kernel)) ~at)) ~at))))
+
+(defn* compile-context-byte-run [(expression Code) (parser Code) (state Code) (one-or-more bool)] (-> Code)
+  (let* [constant (if (run-context? parser) (constant-byte-class (byte-class-key expression)) -1)
+        kernel (if (run-context? parser) (lookup-run (get parser 1) expression) `unavailable)]
+    (if (>= constant 0)
+      (let* [start (p/fresh-identifier "run-start")]
+        `(if (!= (.fatal ~state) experiments.parser-generator.runtime.OK) false
+          (let* [~start (.position ~state)]
+            ~@(if (= constant 1) `[(set! (.position ~state) (len (.source ~state)))] `[])
+            (experiments.parser-generator.runtime.failed! ~state)
+            ~(if one-or-more `(> (.position ~state) ~start) `true))))
+    (if (symbol? kernel "unavailable") (compile-byte-run expression state one-or-more)
+      (let* [start (p/fresh-identifier "run-start") end (p/fresh-identifier "run-end")
+            source (p/fresh-identifier "run-source") length (p/fresh-identifier "run-length")]
+        `(if (!= (.fatal ~state) experiments.parser-generator.runtime.OK) false
+          (let* [~source (.source ~state) ~length (len ~source) ~start (.position ~state)
+                 ~end ~(compile-scalar-prefix expression source length start 2 kernel)]
+            (set! (.position ~state) ~end) (experiments.parser-generator.runtime.failed! ~state)
+            ~(if one-or-more `(> ~end ~start) `true))))))))
+
+;; Choice dispatch can inspect one byte when every alternative has a proven,
+;; nonnullable prefix and disjoint first-byte set. References are excluded:
+;; skipping a rule could change CST/depth exhaustion or its failure diagnostics.
+(defn* call-free? [(expression Code)] (-> bool)
+  (if (or (symbol? (get expression 0) "ref") (symbol? (get expression 0) "rule-choice"))
+      false
+      (let* [(mut valid) true
+            (mut index) 1]
+        (loop (if (or (>= (load index) (len expression)) (not (load valid)))
+                  (break)
+                  (do
+                    (if (p/code-list? (get expression (load index)))
+                        (store! valid
+                                (call-free? (get expression (load index))))
+                        0)
+                    (set! index (+ (load index) 1)))))
+        (load valid))))
+
+;; A byte-class expression, or (unknown). This deliberately does not skip
+;; nullable sequence prefixes. Unknown means ordinary PEG choice is retained.
+(defn* first-byte-class [(expression Code)] (-> Code)
+  (let* [op (get expression 0)]
+    (cond (symbol? op "byte-choices") (interval-choice-first-class (get expression 1))
+          (symbol? op "byte-interval")
+            (let* [low (p/code-str (get expression 1)) high (p/code-str (get expression 2))]
+              `(range ~(cast i64 (get low 0)) ~(cast i64 (get high 0))))
+          (byte-class? expression) expression
+          (symbol? op "lit")
+            (let* [text (p/code-str (get expression 1))]
+              (if (> (len text) 0)
+                  `(range ~(cast i64 (get text 0)) ~(cast i64 (get text 0)))
+                  `(unknown)))
+          (or (symbol? op "some") (symbol? op "ahead")
+              (and (symbol? op "seq") (> (len expression) 1)))
+            (first-byte-class (get expression 1))
+          (symbol? op "choice")
+            (let* [classes (p/code-list-new)
+                  (mut valid) true
+                  (mut index) 1]
+              (loop (if (or (>= (load index) (len expression))
+                            (not (load valid)))
+                        (break)
+                        (let* [child
+                                (first-byte-class (get expression (load index)))]
+                          (if (symbol? (get child 0) "unknown")
+                              (store! valid false)
+                              (p/code-list-push! classes child))
+                          (set! index (+ (load index) 1)))))
+              (if (load valid)
+                  `(choice ~@(p/code-list-done classes))
+                  `(unknown)))
+          :else `(unknown))))
+
+(defn* class-contains? [(expression Code) (byte i64)] (-> bool)
+  (let* [op (get expression 0)]
+    (cond (symbol? op "range")
+            (and (>= byte (p/code-int (get expression 1)))
+                 (<= byte (p/code-int (get expression 2))))
+          (symbol? op "any") true
+          (symbol? op "lit")
+            (= byte (cast i64 (get (p/code-str (get expression 1)) 0)))
+          (symbol? op "choice")
+            (let* [(mut found) false
+                  (mut index) 1]
+              (loop (if (or (>= (load index) (len expression)) (load found))
+                        (break)
+                        (do
+                          (store! found
+                                  (class-contains? (get expression (load index))
+                                                   byte))
+                          (set! index (+ (load index) 1)))))
+              (load found))
+          :else
+            (let* [predicate (get expression 1)
+                  found (class-contains? (get predicate 1) byte)]
+              (if (symbol? (get predicate 0) "not") (not found) found)))))
+
+;; A mismatching first byte must fail before any rule entry/resource effect.
+;; Bare references remain unsafe. A call behind a proven literal/class prefix
+;; can safely be excluded when that prefix cannot match the current byte.
+(defn* prefix-safe? [(expression Code)] (-> bool)
+  (if (call-free? expression)
+      true
+      (let* [op (get expression 0)]
+        (cond (and (symbol? op "seq") (> (len expression) 1))
+                (let* [first (get expression 1)]
+                  (and (prefix-safe? first)
+                       (not (symbol? (get (first-byte-class first) 0) "unknown"))))
+              (or (symbol? op "some") (symbol? op "ahead"))
+                (prefix-safe? (get expression 1))
+              (symbol? op "choice")
+                (let* [(mut index) 1 (mut safe) true]
+                  (loop (if (or (>= (load index) (len expression)) (not (load safe)))
+                            (break)
+                            (do
+                              (store! safe (prefix-safe? (get expression (load index))))
+                              (set! index (+ (load index) 1)))))
+                  (load safe))
+              :else false))))
+
+;; Byte sets are finite compile-time data. Materialize membership once instead
+;; of re-walking a large syntax tree separately for each of the 256 bytes.
+(defn* clear-membership! [(bytes (ptr u8))] (-> i64)
+  (let* [(mut index) 0]
+    (loop (if (>= (load index) 256) (break)
+      (do (store! (p/index bytes (load index)) (cast u8 0))
+          (set! index (+ (load index) 1)))))) 0)
+
+(defn* add-class-membership! [(expression Code) (bytes (ptr u8))] (-> i64)
+  (let* [op (get expression 0)]
+    (cond (or (symbol? op "range") (symbol? op "any"))
+            (let* [low (if (symbol? op "any") 0 (p/code-int (get expression 1)))
+                  high (if (symbol? op "any") 255 (p/code-int (get expression 2)))
+                  (mut byte) low]
+              (loop (if (> (load byte) high) (break)
+                (do (store! (p/index bytes (load byte)) (cast u8 1))
+                    (set! byte (+ (load byte) 1))))))
+          (symbol? op "lit")
+            (store! (p/index bytes (cast i64 (get (p/code-str (get expression 1)) 0))) (cast u8 1))
+          (symbol? op "choice")
+            (let* [(mut index) 1]
+              (loop (if (>= (load index) (len expression)) (break)
+                (do (add-class-membership! (get expression (load index)) bytes)
+                    (set! index (+ (load index) 1))))))
+          :else
+            (let* [predicate (get expression 1)
+                  negate (symbol? (get predicate 0) "not")
+                  members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+                  (mut byte) 0]
+              (clear-membership! members)
+              (add-class-membership! (get predicate 1) members)
+              (loop (if (>= (load byte) 256) (break)
+                (do (if (!= (= (load (p/index members (load byte))) (cast u8 1)) negate)
+                      (store! (p/index bytes (load byte)) (cast u8 1)) 0)
+                    (set! byte (+ (load byte) 1)))))))) 0)
+
+;; Byte membership is static grammar data. Dense/fragmented sets need not
+;; become long branch chains. A narrow set fits one immediate word; wider
+;; sets use 32 immutable bytes, including NUL and the full unsigned byte range.
+(defn* compile-byte-set-test [(expression Code) (byte Code)] (-> Code)
+  (let* [members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+        (mut low) 256 (mut high) -1 (mut count) 0 (mut index) 0]
+    (clear-membership! members) (add-class-membership! expression members)
+    (loop (if (>= (load index) 256) (break)
+      (do (if (!= (load (p/index members (load index))) (cast u8 0))
+            (do (if (= (load low) 256) (set! low (load index)) 0)
+                (set! high (load index)) (set! count (+ (load count) 1))) 0)
+          (set! index (+ (load index) 1)))))
+    (cond (= (load count) 0) `false
+          (= (load count) (+ (- (load high) (load low)) 1))
+            `(and (>= ~byte (cast u8 ~(load low))) (<= ~byte (cast u8 ~(load high))))
+          (< (- (load high) (load low)) 64)
+            (let* [(mut bits) (cast u64 0) relative (p/fresh-identifier "set-relative")]
+              (set! index (load low))
+              (loop (if (> (load index) (load high)) (break)
+                (do (if (!= (load (p/index members (load index))) (cast u8 0))
+                      (set! bits (p/ior (load bits) (p/ishl (cast u64 1) (cast u64 (- (load index) (load low)))))) 0)
+                    (set! index (+ (load index) 1)))))
+              `(let* [~relative (- (cast i64 ~byte) ~(load low))]
+                 (and (< (cast u64 ~relative) (cast u64 ~(+ (- (load high) (load low)) 1)))
+                   (!= (p/iand (p/ishr (cast u64 ~(cast i64 (load bits))) (cast u64 ~relative)) (cast u64 1)) (cast u64 0)))))
+          :else
+            (let* [bytes (p/code-list-new) (mut group) 0]
+              (loop (if (>= (load group) 32) (break)
+                (let* [(mut bits) 0 (mut bit) 0]
+                  (loop (if (>= (load bit) 8) (break)
+                    (do (if (!= (load (p/index members (+ (* (load group) 8) (load bit)))) (cast u8 0))
+                          (set! bits (p/ior (load bits) (p/ishl 1 (load bit)))) 0)
+                        (set! bit (+ (load bit) 1)))))
+                  (p/code-list-push! bytes `~(load bits))
+                  (set! group (+ (load group) 1)))))
+              (let* [table (p/bytes->str `[~@(p/code-list-done bytes)])]
+                `(!= (p/iand (p/ishr (cast u64 (get ~table (p/ishr (cast i64 ~byte) 3)))
+                                     (p/iand (cast u64 ~byte) (cast u64 7))) (cast u64 1)) (cast u64 0)))))))
+
+;; Canonicalize the finite byte set before emission. Large overlapping unions
+;; should not generate thousands of redundant tests for the same first byte.
+(defn* compact-class [(expression Code)] (-> Code)
+  (let* [ranges (p/code-list-new) (mut start) -1 (mut byte) 0
+        members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))]
+    (clear-membership! members)
+    (add-class-membership! expression members)
+    (loop (if (> (load byte) 256)
+              (break)
+              (do
+                (if (and (< (load byte) 256) (= (load (p/index members (load byte))) (cast u8 1)))
+                    (if (< (load start) 0) (store! start (load byte)) 0)
+                    (if (>= (load start) 0)
+                        (do
+                          (p/code-list-push! ranges `(range ~(load start) ~(- (load byte) 1)))
+                          (store! start -1))
+                        0))
+                (set! byte (+ (load byte) 1)))))
+    `(choice ~@(p/code-list-done ranges))))
+
+(defn* choice-classes [(expression Code)] (-> Code)
+  (let* [classes (p/code-list-new) (mut valid) true (mut index) 1
+        seen (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+        members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))]
+    (clear-membership! seen)
+    (loop (if (or (>= (load index) (len expression)) (not (load valid))) (break)
+      (let* [child (get expression (load index)) first (first-byte-class child)]
+        (if (or (not (call-free? child)) (symbol? (get first 0) "unknown"))
+          (store! valid false)
+          (let* [(mut byte) 0]
+            (clear-membership! members)
+            (add-class-membership! first members)
+            (loop (if (or (>= (load byte) 256) (not (load valid))) (break)
+              (do (if (= (load (p/index members (load byte))) (cast u8 1))
+                    (if (= (load (p/index seen (load byte))) (cast u8 1))
+                      (store! valid false)
+                      (store! (p/index seen (load byte)) (cast u8 1))) 0)
+                  (set! byte (+ (load byte) 1)))))
+            (p/code-list-push! classes first)))
+        (set! index (+ (load index) 1)))))
+    (if (load valid) `[~@(p/code-list-done classes)] `[])))
+
+;; Overlapping FIRST sets do not prevent rejecting an individual alternative.
+;; Keep PEG order and the existing failure effect, but load the lookahead byte
+;; once for the entire choice. A rejected prefix cannot have entered any rules.
+(defn* prefix-chain-class [(expression Code) (begin i64) (end i64)] (-> Code)
+  (let* [classes (p/code-list-new) (mut index) begin]
+    (loop (if (>= (load index) end) (break)
+      (do (p/code-list-push! classes (first-byte-class (get expression (load index))))
+          (set! index (+ (load index) 1)))))
+    (compact-class `(choice ~@(p/code-list-done classes)))))
+(defn* class-subset? [(known Code) (required Code)] (-> bool)
+  (let* [left (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+        right (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+        (mut byte) 0 (mut subset) true]
+    (clear-membership! left) (clear-membership! right)
+    (add-class-membership! known left) (add-class-membership! required right)
+    (loop (if (or (>= (load byte) 256) (not (load subset))) (break)
+      (do (if (and (!= (load (p/index left (load byte))) (cast u8 0))
+                   (= (load (p/index right (load byte))) (cast u8 0)))
+            (set! subset false) 0)
+          (set! byte (+ (load byte) 1)))))
+    (load subset)))
+(defn* compile-prefix-chain [(expression Code) (begin i64) (end i64)
+                            (parser Code) (state Code) (byte Code) (known Code)] (-> Code)
+  (if (>= begin end) `false
+    (let* [required (prefix-chain-class expression begin end)
+           implied (class-subset? known required)
+           leaf (= (- end begin) 1)
+           guard (and (not implied) (or leaf (>= (- end begin) 4)))
+           next-known (if guard required known)
+           body (if (= (- end begin) 1)
+             (if (byte-class? (get expression begin))
+               `(do (set! (.position ~state) (+ (.position ~state) 1)) true)
+               (compile-expression (get expression begin) parser state))
+             (let* [middle (+ begin (/ (- end begin) 2))
+                    first (compile-prefix-chain expression begin middle parser state byte next-known)
+                    rest (compile-prefix-chain expression middle end parser state byte next-known)]
+               `(or ~first (and (= (.fatal ~state) experiments.parser-generator.runtime.OK) ~rest))))]
+      (if guard `(if ~(byte-class-test required byte) ~body (experiments.parser-generator.runtime.failed! ~state)) body))))
+
+;; Tiny overlapping choices are already short chains. Adding a decision tree
+;; there increases emitted code without avoiding enough alternative bodies.
+;; This language-independent size budget complements the native/table budget.
+(const PREFIX-CHOICE-MINIMUM i64 8)
+(defn* compile-choice [(expression Code) (parser Code) (state Code)] (-> Code)
+  (let* [classes (choice-classes expression)]
+    (if (= (len classes) 0)
+        (let* [first (first-byte-class expression)
+              byte (p/fresh-identifier "prefix-byte")]
+          (if (and (prefix-safe? expression)
+                   (not (symbol? (get first 0) "unknown")))
+              `(if (< (.position ~state) (len (.source ~state)))
+                   (let* [~byte (get (.source ~state) (.position ~state))]
+                     (if ~(byte-class-test (compact-class first) byte)
+                         ~(if (>= (- (len expression) 1) PREFIX-CHOICE-MINIMUM)
+                            (compile-prefix-chain expression 1 (len expression) parser state byte (compact-class first))
+                            (compile-chain expression 1 parser state false))
+                         (experiments.parser-generator.runtime.failed! ~state)))
+                   (experiments.parser-generator.runtime.failed! ~state))
+              (compile-chain expression 1 parser state false)))
+        (let* [byte (p/fresh-identifier "choice-byte")
+              branches (p/code-list-new)
+              (mut index) 0]
+          (loop (if (>= (load index) (len classes))
+                    (break)
+                    (do
+                      (p/code-list-push! branches
+                                         (byte-class-test (get classes
+                                                               (load index))
+                                                          byte))
+                      (p/code-list-push! branches
+                                         (compile-expression (get expression
+                                                                  (+ (load index)
+                                                                     1))
+                                                             parser
+                                                             state))
+                      (set! index (+ (load index) 1)))))
+          `(if (>= (.position ~state) (len (.source ~state)))
+               (experiments.parser-generator.runtime.failed! ~state)
+               (let* [~byte (get (.source ~state) (.position ~state))]
+                 (cond ~@(p/code-list-done branches) :else
+                       (experiments.parser-generator.runtime.failed! ~state))))))))
+
+(defn* finite-cost [(expression Code)] (-> i64)
+  (let* [op (get expression 0)]
+    (if (or (symbol? op "lit") (symbol? op "range") (symbol? op "any") (symbol? op "end")) 1
+      (if (or (symbol? op "seq") (symbol? op "choice"))
+        (let* [(mut cost) 1 (mut index) 1]
+          (loop (if (or (>= (load index) (len expression)) (= (load cost) 0)) (break)
+            (let* [child (finite-cost (get expression (load index)))]
+              (set! cost (if (= child 0) 0 (+ (load cost) child)))
+              (set! index (+ (load index) 1)))))
+          (load cost)) 0))))
+
+(defn* append-finite-mask! [(expression Code) (bytes (ptr (ArrayList u8)))] (-> i64)
+  (let* [members (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+         ranges (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+         (mut count) 0 (mut start) -1 (mut byte) 0 (mut group) 0]
+    (clear-membership! members)
+    (add-class-membership! expression members)
+    (loop (if (> (load byte) 256) (break)
+      (do (if (and (< (load byte) 256) (!= (load (p/index members (load byte))) (cast u8 0)))
+            (if (< (load start) 0) (set! start (load byte)) 0)
+            (if (>= (load start) 0)
+              (do (store! (p/index ranges (* (load count) 2)) (cast u8 (load start)))
+                  (store! (p/index ranges (+ (* (load count) 2) 1)) (cast u8 (- (load byte) 1)))
+                  (set! count (+ (load count) 1)) (set! start -1)) 0))
+          (set! byte (+ (load byte) 1)))))
+    ;; Choose the smaller representation: zero + 32 bitmap bytes, or a range
+    ;; count followed by byte pairs. Zero remains unambiguous for the empty set.
+    (if (and (> (load count) 0) (< (+ 1 (* (load count) 2)) 33))
+      (do (push! bytes (cast u8 (load count))) (set! byte 0)
+          (loop (if (>= (load byte) (* (load count) 2)) (break)
+            (do (push! bytes (load (p/index ranges (load byte))))
+                (set! byte (+ (load byte) 1))))))
+      (do (push! bytes (cast u8 0))
+    (loop (if (>= (load group) 32) (break)
+      (let* [(mut bits) (cast u64 0) (mut bit) 0]
+        (loop (if (>= (load bit) 8) (break)
+          (do (if (!= (load (p/index members (+ (* (load group) 8) (load bit)))) (cast u8 0))
+                (set! bits (p/ior (load bits) (p/ishl (cast u64 1) (cast u64 (load bit))))) 0)
+              (set! bit (+ (load bit) 1)))))
+        (push! bytes (cast u8 (load bits)))
+        (set! group (+ (load group) 1)))))))) 0)
+
+(defn* append-finite! [(expression Code) (bytes (ptr (ArrayList u8)))] (-> i64)
+  (let* [op (get expression 0) start (len (load bytes))
+         byte-set (and (symbol? op "choice") (byte-class? expression))
+         classes (if (and (symbol? op "choice") (not byte-set)) (choice-classes expression) `[])
+         opcode (cond byte-set 5 (> (len classes) 0) 6
+                      (or (symbol? op "range") (symbol? op "any")) 0
+                      (symbol? op "lit") 1 (symbol? op "seq") 2
+                      (symbol? op "choice") 3 :else 4)]
+    (push! bytes (cast u8 opcode))
+    (push! bytes (cast u8 0)) (push! bytes (cast u8 0))
+    (push! bytes (cast u8 0)) (push! bytes (cast u8 0))
+    (cond (= opcode 0)
+            (do (push! bytes (cast u8 (if (symbol? op "any") 0 (p/code-int (get expression 1)))))
+                (push! bytes (cast u8 (if (symbol? op "any") 255 (p/code-int (get expression 2))))))
+          (= opcode 1)
+            (let* [text (p/code-str (get expression 1)) (mut index) 0]
+              (loop (if (>= (load index) (len text)) (break)
+                (do (push! bytes (get text (load index))) (set! index (+ (load index) 1))))))
+          (= opcode 5) (append-finite-mask! expression bytes)
+          (or (= opcode 2) (= opcode 3) (= opcode 6))
+            (let* [(mut index) 1]
+              (loop (if (>= (load index) (len expression)) (break)
+                (do (if (= opcode 6) (append-finite-mask! (get classes (- (load index) 1)) bytes) 0)
+                    (append-finite! (get expression (load index)) bytes)
+                    (set! index (+ (load index) 1)))))) :else 0)
+    (let* [end (len (load bytes))]
+      (if (> end 4294967295) (reject expression "finite grammar table exceeds its u32 address space") 0)
+      (set! bytes (+ start 1) (cast u8 (% end 256)))
+      (set! bytes (+ start 2) (cast u8 (% (/ end 256) 256)))
+      (set! bytes (+ start 3) (cast u8 (% (/ end 65536) 256)))
+      (set! bytes (+ start 4) (cast u8 (% (/ end 16777216) 256))))) 0)
+
+(defn* finite-program [(expression Code)] (-> Code)
+  (let* [(mut bytes) (ArrayList::new [u8] (malloc-allocator))
+         code (p/code-list-new) (mut index) 0]
+    (append-finite! expression (mut bytes))
+    (loop (if (>= (load index) (len bytes)) (break)
+      (do (p/code-list-push! code `~(cast i64 (get bytes (load index))))
+          (set! index (+ (load index) 1)))))
+    (free! (mut bytes))
+    (p/bytes->str `[~@(p/code-list-done code)])))
+
+;; Every failed interval whose first byte is impossible fails at the same input
+;; position. A union guard can reject that case without walking the table; it
+;; must not dispatch/reorder alternatives that could consume a shared prefix.
+(defn* interval-choice-first-class [(encoded Code)] (-> Code)
+  (let* [bytes (p/code-str encoded) classes (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len bytes)) (break)
+      (let* [width (cast i64 (get bytes (load index))) begin (+ (load index) 1)
+             end (+ begin (* width 4))]
+        (if (or (= width 0) (> end (len bytes)))
+          (do (reject encoded "invalid byte interval choice table") (break))
+          (do (p/code-list-push! classes
+                `(range ~(cast i64 (get bytes begin)) ~(cast i64 (get bytes (+ begin width)))))
+              (set! index end))))))
+    (compact-class `(choice ~@(p/code-list-done classes)))))
+
+(const NATIVE-FINITE-BUDGET i64 16)
+
+(defn* compile-expression [(expression Code) (parser Code) (state Code)] (-> Code)
+  (if (> (finite-cost expression) NATIVE-FINITE-BUDGET)
+    `(experiments.parser-generator.runtime.finite-program! ~state ~(finite-program expression))
+    (compile-native-expression expression parser state)))
+
+;; Recognition-only rule choices can reject impossible first bytes while
+;; preserving the rule-entry depth protocol. Unknown prefixes retain calls.
+(defn* rule-choice-classes [(roots Code) (rules Code)] (-> Code)
+  (let* [choices (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len roots)) (break)
+      (let* [name (get roots (load index)) rule (get rules (rule-index rules name))
+             expression (get rule 1) first (first-byte-class expression)
+             known (and (prefix-safe? expression) (not (symbol? (get first 0) "unknown")))]
+        (p/code-list-push! choices `[~name ~(if known (compact-class first) `(unknown))])
+        (set! index (+ (load index) 1))))) `[~@(p/code-list-done choices)]))
+(defn* rule-selection-first-class [(choices Code) (begin i64) (end i64)] (-> Code)
+  (let* [classes (p/code-list-new) (mut index) begin (mut known) true]
+    (loop (if (or (>= (load index) end) (not (load known))) (break)
+      (let* [first (get (get choices (load index)) 1)]
+        (if (symbol? (get first 0) "unknown") (store! known false) (p/code-list-push! classes first))
+        (set! index (+ (load index) 1)))))
+    (if (load known) (compact-class `(choice ~@(p/code-list-done classes))) `(unknown))))
+(defn* compile-rule-selection-tree [(choices Code) (begin i64) (end i64)
+                                    (parser Code) (state Code) (lookahead Code) (known Code)] (-> Code)
+  (let* [first (rule-selection-first-class choices begin end)
+         guard (and (not (symbol? (get first 0) "unknown"))
+                    (or (symbol? (get known 0) "unknown") (not (class-subset? known first))))
+         next-known (if guard first known)
+         start (get lookahead 0) byte (get lookahead 1)
+         body
+    (if (= (- end begin) 1)
+      `(if ~(compile-rule-call parser (get (get choices begin) 0) state) ~begin -1)
+      (let* [middle (+ begin (/ (- end begin) 2)) selected (p/fresh-identifier "selected")]
+        `(let* [~selected ~(compile-rule-selection-tree choices begin middle parser state lookahead next-known)]
+           (if (or (>= ~selected 0) (!= (.fatal ~state) experiments.parser-generator.runtime.OK)) ~selected
+             ~(compile-rule-selection-tree choices middle end parser state lookahead next-known)))))]
+    (if guard
+      `(if (and (>= ~byte 0) ~(byte-class-test first `(cast u8 ~byte)))
+         ~body (do ~(compile-recognition-mismatch parser state start) -1))
+      body)))
+
+;; Failed recognition rules restore their entry position. Until an alternative
+;; succeeds, every branch therefore sees the same byte. EOF is a separate
+;; sentinel: unknown/nullable alternatives still run there. A guard can be
+;; omitted only when an enclosing successful guard proves its membership set.
+(defn* compile-rule-selection [(choices Code) (begin i64) (end i64) (parser Code) (state Code)] (-> Code)
+  (let* [byte (p/fresh-identifier "selection-byte") start (p/fresh-identifier "selection-start")]
+    `(if (!= (.fatal ~state) experiments.parser-generator.runtime.OK) -1
+       (let* [~start (.position ~state)
+              ~byte (if (< ~start (len (.source ~state)))
+                        (cast i64 (get (.source ~state) ~start)) -1)]
+         ~(compile-rule-selection-tree choices begin end parser state `[~start ~byte] `(unknown))))))
+
+;; Applied after validation and active-rule analysis, only for recognition.
+;; The internal marker carries static classes, not arbitrary parser code.
+(defn* recognition-choices [(expression Code) (rules Code)] (-> Code)
+  (let* [op (get expression 0) (mut references) (and (symbol? op "choice") (> (len expression) 1))
+         roots (p/code-list-new) (mut index) 1]
+    (loop (if (or (>= (load index) (len expression)) (not (load references))) (break)
+      (let* [child (get expression (load index))]
+        (if (and (p/code-list? child) (= (len child) 2) (symbol? (get child 0) "ref"))
+          (p/code-list-push! roots (get child 1)) (store! references false))
+        (set! index (+ (load index) 1)))))
+    (if (load references)
+      (let* [choices (rule-choice-classes `[~@(p/code-list-done roots)] rules)
+             (mut known) false (mut at) 0]
+        (loop (if (>= (load at) (len choices)) (break)
+          (do (if (not (symbol? (get (get (get choices (load at)) 1) 0) "unknown")) (store! known true) 0)
+              (set! at (+ (load at) 1)))))
+        (if (load known) `(rule-choice ~choices) expression))
+      (let* [children (p/code-list-new) (mut at) 0]
+        (loop (if (>= (load at) (len expression)) (break)
+          (let* [child (get expression (load at))]
+            (p/code-list-push! children
+              (if (and (> (load at) 0) (p/code-list? child) (> (len child) 0))
+                (recognition-choices child rules) child))
+            (set! at (+ (load at) 1))))) `(~@(p/code-list-done children))))))
+
+(defn* compile-native-expression [(expression Code) (parser Code) (state Code)]
+  (-> Code)
+  (let* [op (get expression 0)
+        at (p/fresh-identifier "at")
+        count (p/fresh-identifier "count")
+        matched (p/fresh-identifier "matched")]
+    (cond (symbol? op "rule-choice")
+            `(>= ~(compile-rule-selection (get expression 1) 0 (len (get expression 1)) parser state) 0)
+          (and (symbol? op "choice") (byte-class? expression))
+            (let* [byte (p/fresh-identifier "class-byte")]
+              `(if (< (.position ~state) (len (.source ~state)))
+                   (let* [~byte (get (.source ~state) (.position ~state))]
+                     (if ~(byte-class-test expression byte)
+                         (do
+                           (set! (.position ~state) (+ (.position ~state) 1))
+                           true)
+                         (experiments.parser-generator.runtime.failed! ~state)))
+                   (experiments.parser-generator.runtime.failed! ~state)))
+          (symbol? op "byte-interval")
+            `(experiments.parser-generator.runtime.byte-interval! ~state ~(get expression 1) ~(get expression 2)
+               ~(get expression 3) ~(get expression 4))
+          (symbol? op "byte-choices")
+            (let* [byte (p/fresh-identifier "interval-first-byte")
+                   first (interval-choice-first-class (get expression 1))]
+              `(if (!= (.fatal ~state) experiments.parser-generator.runtime.OK) false
+                 (if (< (.position ~state) (len (.source ~state)))
+                   (let* [~byte (get (.source ~state) (.position ~state))]
+                     (if ~(byte-class-test first byte)
+                       (experiments.parser-generator.runtime.byte-choices! ~state ~(get expression 1))
+                       (experiments.parser-generator.runtime.failed! ~state)))
+                   (experiments.parser-generator.runtime.failed! ~state))))
+          (symbol? op "lit") `(experiments.parser-generator.runtime.literal! ~state ~(get expression 1))
+          (symbol? op "range")
+            `(experiments.parser-generator.runtime.range! ~state ~(get expression 1) ~(get expression 2))
+          (symbol? op "any") `(experiments.parser-generator.runtime.range! ~state 0 255)
+          (symbol? op "end") `(experiments.parser-generator.runtime.end! ~state)
+          (symbol? op "ref")
+            (compile-rule-call parser (get expression 1) state)
+          (or (symbol? op "not") (symbol? op "ahead"))
+            (let* [farthest (p/fresh-identifier "farthest")]
+              `(let* [~at (.position ~state)
+                     ~count (.count ~state)
+                     ~farthest (.farthest ~state)
+                     ~matched
+                       ~(compile-expression (get expression 1) parser state)]
+                 (set! (.position ~state) ~at)
+                 (set! (.count ~state) ~count)
+                 (if (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                     (set! (.farthest ~state) ~farthest)
+                     0)
+                 (if (and (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                          ~(if (symbol? op "not") `(not ~matched) matched))
+                     true
+                     (experiments.parser-generator.runtime.failed! ~state))))
+          (and (or (symbol? op "many") (symbol? op "some"))
+               (byte-class? (get expression 1)))
+            (compile-context-byte-run (get expression 1) parser state (symbol? op "some"))
+          (and (or (symbol? op "many") (symbol? op "some"))
+               (run-context? parser) (= (len parser) 4)
+               (> (len (mixed-repeat-plan (get expression 1) (get parser 3))) 0))
+            (compile-mixed-repeat expression parser state (mixed-repeat-plan (get expression 1) (get parser 3)))
+          (or (symbol? op "many") (symbol? op "some"))
+            (let* [iterations (p/fresh-identifier "iterations")
+                  before (p/fresh-identifier "before")
+                  nodes (p/fresh-identifier "nodes")]
+              `(let* [(mut ~iterations) 0]
+                 (loop (let* [~before (.position ~state)
+                             ~nodes (.count ~state)]
+                         (if ~(compile-expression (get expression 1)
+                                                  parser
+                                                  state)
+                             (set! ~iterations (+ (load ~iterations) 1))
+                             (do
+                               (set! (.position ~state) ~before)
+                               (set! (.count ~state) ~nodes)
+                               (break)))))
+                 (and (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                      ~(if (symbol? op "some") `(> (load ~iterations) 0) `true))))
+          :else
+            `(let* [~at (.position ~state)
+                   ~count (.count ~state)
+                   ~matched
+                     ~(cond (symbol? op "seq")
+                              (compile-chain expression 1 parser state true)
+                            (symbol? op "choice")
+                              (compile-choice expression parser state)
+                            :else
+                              (compile-expression (get expression 1)
+                                                  parser
+                                                  state))]
+               (if (and ~matched (= (.fatal ~state) experiments.parser-generator.runtime.OK))
+                   true
+                   (do
+                     (set! (.position ~state) ~at)
+                     (set! (.count ~state) ~count)
+                     ~(if (symbol? op "opt")
+                          `(= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                          `false)))))))
+
+;; Saturated transitive expansion costs bound forced inlining, including shared
+;; DAGs. Unresolved recursive dependencies stay at zero and retain normal calls.
+;; Account for expanded byte-run callers, rather than treating a generated
+;; prefix, vector dispatch and scalar tail as just two grammar operators.
+(const INLINE-GRAMMAR-BUDGET i64 256)
+
+(defn* emitted-form-cost [(code Code)] (-> i64)
+  (if (or (p/code-list? code) (p/code-vector? code))
+    (let* [(mut total) 1 (mut i) 0]
+      (loop (if (>= (load i) (len code)) (break)
+        (do (set! total (+ (load total) (emitted-form-cost (get code (load i)))))
+            (set! i (+ (load i) 1))))) (load total)) 0))
+
+;; Summarize the local emitted cost and reference multiplicities once.
+;; Fixed-point rounds below manipulate numbers, not temporary parser code.
+(defn* collect-cost-references! [(expression Code) (rules Code)
+                                  (references (ptr (ArrayList Code)))] (-> i64)
+  (if (symbol? (get expression 0) "ref")
+    (push! references `~(rule-index rules (get expression 1)))
+    (let* [(mut i) 1]
+      (loop (if (>= (load i) (len expression)) (break)
+        (do (if (p/code-list? (get expression (load i)))
+              (collect-cost-references! (get expression (load i)) rules references) 0)
+            (set! i (+ (load i) 1))))))) 0)
+
+(defn* local-expansion-cost [(expression Code) (rules Code)
+                              (references (ptr (ArrayList Code)))] (-> i64)
+  (collect-cost-references! expression rules references)
+  (let* [(mut pool) (ArrayList::new [Code] (malloc-allocator))
+        runs (p/code-list-new) (mut i) 0]
+    (collect-runs! expression (mut pool) rules)
+    (loop (if (>= (load i) (len pool)) (break)
+      (do (p/code-list-push! runs (get pool (load i))) (set! i (+ (load i) 1)))))
+    (free! (mut pool))
+    ;; Count the actual emitted rule, including entry checks, restoration,
+    ;; choice guards and scan prefixes. Grammar operator counts underestimate
+    ;; those costs and can force large generated functions into every caller.
+    (emitted-form-cost
+      (compile-recognition-rule `cost-parser `(cost-rule ~expression) rules
+        `cost-internal `[] `[] `[~@(p/code-list-done runs)]))))
+
+(defn* selected-expansion-costs [(rules Code) (reachable Code) (compiled (ArrayList Code))] (-> Code)
+  (let* [local (p/code-list-new) edges (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) (len rules)) (break)
+      (let* [(mut references) (ArrayList::new [Code] (malloc-allocator))
+            cost (if (= (p/code-int (get reachable (load i))) 1)
+                     (if (= (len compiled) 0)
+                       (local-expansion-cost (get (get rules (load i)) 1) rules (mut references))
+                       (do (collect-cost-references! (get (get rules (load i)) 1) rules (mut references))
+                           (emitted-form-cost (get compiled (load i))))) 0)
+            refs (p/code-list-new) (mut j) 0]
+        (loop (if (>= (load j) (len references)) (break)
+          (do (p/code-list-push! refs (get references (load j))) (set! j (+ (load j) 1)))))
+        (p/code-list-push! local `~cost)
+        (p/code-list-push! edges `[~@(p/code-list-done refs)])
+        (free! (mut references))
+        (set! i (+ (load i) 1)))))
+    (let* [base `[~@(p/code-list-done local)] refs `[~@(p/code-list-done edges)]
+          (mut costs) (zero-rule-flags rules) (mut round) 0]
+      (loop (if (> (load round) (len rules)) (break)
+        (let* [next (p/code-list-new) (mut index) 0 (mut changed) false]
+          (loop (if (>= (load index) (len rules)) (break)
+            (let* [(mut total) (p/code-int (get base (load index)))
+                  (mut resolved) true (mut j) 0 calls (get refs (load index))]
+              (loop (if (>= (load j) (len calls)) (break)
+                (let* [cost (p/code-int (get (load costs) (p/code-int (get calls (load j)))))]
+                  (if (= cost 0) (set! resolved false) (set! total (+ (load total) cost)))
+                  (if (> (load total) INLINE-GRAMMAR-BUDGET) (set! total (+ INLINE-GRAMMAR-BUDGET 1)) 0)
+                  (set! j (+ (load j) 1)))))
+              (let* [cost (if (load resolved) (load total) 0)]
+                (p/code-list-push! next `~cost)
+                (if (!= cost (p/code-int (get (load costs) (load index)))) (set! changed true) 0))
+              (set! index (+ (load index) 1)))))
+          (set! costs `[~@(p/code-list-done next)])
+          (if (not (load changed)) (break) 0)
+          (set! round (+ (load round) 1)))))
+      (load costs))))
+
+;; Bound total forced code growth as well as growth inside a single caller.
+;; Root wrappers contribute a use; unreachable grammar bodies contribute none.
+(defn* rule-use-counts [(rules Code) (reachable Code) (roots Code)] (-> Code)
+  (let* [(mut uses) (ArrayList::new [i64] (malloc-allocator))
+        result (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) (len rules)) (break)
+      (do (push! (mut uses) 0) (set! i (+ (load i) 1)))))
+    (set! i 0)
+    (loop (if (>= (load i) (len roots)) (break)
+      (let* [index (rule-index rules (get roots (load i)))]
+        (store! (p/index (.data uses) index) (+ (get uses index) 1))
+        (set! i (+ (load i) 1)))))
+    (set! i 0)
+    (loop (if (>= (load i) (len rules)) (break)
+      (do (if (= (p/code-int (get reachable (load i))) 1)
+        (let* [(mut references) (ArrayList::new [Code] (malloc-allocator)) (mut j) 0]
+          (collect-cost-references! (get (get rules (load i)) 1) rules (mut references))
+          (loop (if (>= (load j) (len references)) (break)
+            (let* [index (p/code-int (get references (load j)))]
+              (store! (p/index (.data uses) index) (+ (get uses index) 1))
+              (set! j (+ (load j) 1)))))
+          (free! (mut references))) 0)
+        (set! i (+ (load i) 1)))))
+    (set! i 0)
+    (loop (if (>= (load i) (len uses)) (break)
+      (do (p/code-list-push! result `~(get uses (load i))) (set! i (+ (load i) 1)))))
+    (free! (mut uses)) `[~@(p/code-list-done result)]))
+
+(defn* expansion-costs [(rules Code)] (-> Code)
+  (let* [selected (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) (len rules)) (break)
+      (do (p/code-list-push! selected `1) (set! i (+ (load i) 1)))))
+    (let* [(mut compiled) (ArrayList::new [Code] (malloc-allocator))
+           costs (selected-expansion-costs (lower-rules rules) `[~@(p/code-list-done selected)] (load compiled))]
+      (free! (mut compiled)) costs)))
+
+;; An inlined caller duplicates its callees' call sites. Counting only authored
+;; edges misses that growth in shared DAGs. Propagate a conservative bound using
+;; the initial inline candidates; rejecting candidates afterwards can only
+;; reduce it. Recursive rules have zero expansion cost and never propagate.
+(defn* expanded-rule-use-counts [(rules Code) (reachable Code) (roots Code) (costs Code)] (-> Code)
+  (let* [base (rule-use-counts rules reachable roots)
+         edges (p/code-list-new) (mut i) 0]
+    (loop (if (>= (load i) (len rules)) (break)
+      (let* [(mut refs) (ArrayList::new [Code] (malloc-allocator))
+             items (p/code-list-new) (mut j) 0
+             cost (p/code-int (get costs (load i)))
+             count (p/code-int (get base (load i)))]
+        (if (and (= (p/code-int (get reachable (load i))) 1) (> cost 0)
+                 (<= cost (/ INLINE-GRAMMAR-BUDGET (if (> count 0) count 1))))
+          (collect-cost-references! (get (get rules (load i)) 1) rules (mut refs)) 0)
+        (loop (if (>= (load j) (len refs)) (break)
+          (do (p/code-list-push! items (get refs (load j))) (set! j (+ (load j) 1)))))
+        (p/code-list-push! edges `[~@(p/code-list-done items)])
+        (free! (mut refs)) (set! i (+ (load i) 1)))))
+    (let* [calls `[~@(p/code-list-done edges)] (mut uses) base (mut round) 0]
+      (loop (if (>= (load round) (len rules)) (break)
+        (let* [(mut next) (ArrayList::new [i64] (malloc-allocator))
+               result (p/code-list-new) (mut changed) false]
+          (set! i 0)
+          (loop (if (>= (load i) (len rules)) (break)
+            (do (push! (mut next) (p/code-int (get base (load i)))) (set! i (+ (load i) 1)))))
+          (set! i 0)
+          (loop (if (>= (load i) (len rules)) (break)
+            (let* [refs (get calls (load i)) copies (p/code-int (get (load uses) (load i))) (mut j) 0]
+              (loop (if (>= (load j) (len refs)) (break)
+                (let* [target (p/code-int (get refs (load j))) total (+ (get next target) copies)]
+                  (store! (p/index (.data next) target)
+                    (if (> total INLINE-GRAMMAR-BUDGET) (+ INLINE-GRAMMAR-BUDGET 1) total))
+                  (set! j (+ (load j) 1)))))
+              (set! i (+ (load i) 1)))))
+          (set! i 0)
+          (loop (if (>= (load i) (len rules)) (break)
+            (do (p/code-list-push! result `~(get next (load i)))
+                (if (!= (get next (load i)) (p/code-int (get (load uses) (load i)))) (set! changed true) 0)
+                (set! i (+ (load i) 1)))))
+          (free! (mut next)) (set! uses `[~@(p/code-list-done result)])
+          (if (not (load changed)) (break) 0)
+          (set! round (+ (load round) 1)))))
+      (load uses))))
+
+;; UTF-8 intervals lower to ordinary byte PEGs before all grammar analyses.
+;; Splitting by encoding width and the surrogate gap prevents overlong encodings,
+;; surrogate encodings and values above U+10FFFF without a runtime decoder.
+(defn* scalar-bound? [(value i64)] (-> bool)
+  (and (>= value 0)
+       (<= value 1114111)
+       (or (< value 55296) (> value 57343))))
+
+(defn* utf8-bytes [(value i64) (width i64)] (-> Code)
+  (let* [bytes (p/code-list-new)
+        (mut divisor) 1
+        (mut index) 1]
+    (loop (if (>= (load index) width)
+              (break)
+              (do
+                (set! divisor (* (load divisor) 64))
+                (set! index (+ (load index) 1)))))
+    (p/code-list-push! bytes
+                       `~(+ (if (= width 1)
+                                0
+                                (if (= width 2) 192 (if (= width 3) 224 240)))
+                            (/ value (load divisor))))
+    (loop (if (<= (load divisor) 1)
+              (break)
+              (do
+                (set! divisor (/ (load divisor) 64))
+                (p/code-list-push! bytes
+                                   `~(+ 128 (% (/ value (load divisor)) 64))))))
+    `[~@(p/code-list-done bytes)]))
+
+(defn* filled-tail [(bytes Code) (after i64) (fill i64)] (-> Code)
+  (let* [result (p/code-list-new)
+        (mut index) 0]
+    (loop (if (>= (load index) (len bytes))
+              (break)
+              (do
+                (p/code-list-push! result
+                                   (if (> (load index) after)
+                                       `~fill
+                                       (get bytes (load index))))
+                (set! index (+ (load index) 1)))))
+    `[~@(p/code-list-done result)]))
+
+(defn* byte-interval [(low Code) (high Code) (index i64)] (-> Code)
+  (let* [a (p/code-int (get low index))
+        b (p/code-int (get high index))]
+    (if (= (+ index 1) (len low))
+        `(range ~a ~b)
+        (if (= a b)
+            `(seq (range ~a ~a) ~(byte-interval low high (+ index 1)))
+            (let* [alternatives (p/code-list-new)]
+              (p/code-list-push! alternatives
+                                 `(seq (range ~a ~a)
+                                       ~(byte-interval low
+                                                       (filled-tail low
+                                                                    index
+                                                                    191)
+                                                       (+ index 1))))
+              (if (< (+ a 1) b)
+                  (p/code-list-push! alternatives
+                                     `(seq (range ~(+ a 1) ~(- b 1))
+                                           ~(byte-interval (filled-tail low
+                                                                        index
+                                                                        128)
+                                                           (filled-tail high
+                                                                        index
+                                                                        191)
+                                                           (+ index 1))))
+                  0)
+              (p/code-list-push! alternatives
+                                 `(seq (range ~b ~b)
+                                       ~(byte-interval (filled-tail high
+                                                                    index
+                                                                    128)
+                                                       high
+                                                       (+ index 1))))
+              `(choice ~@(p/code-list-done alternatives)))))))
+
+(defn* utf8-interval [(low i64) (high i64)] (-> Code)
+  (let* [segments
+          `[[0 127 1]
+            [128 2047 2]
+            [2048 55295 3]
+            [57344 65535 3]
+            [65536 1114111 4]]
+        alternatives (p/code-list-new)
+        (mut index) 0]
+    (loop (if (>= (load index) (len segments))
+              (break)
+              (let* [segment (get segments (load index))
+                    floor (p/code-int (get segment 0))
+                    ceiling (p/code-int (get segment 1))
+                    a (if (> low floor) low floor)
+                    b (if (< high ceiling) high ceiling)
+                    width (p/code-int (get segment 2))]
+                (if (<= a b)
+                    (p/code-list-push! alternatives
+                                       (byte-interval (utf8-bytes a width)
+                                                      (utf8-bytes b width)
+                                                      0))
+                    0)
+                (set! index (+ (load index) 1)))))
+    `(choice ~@(p/code-list-done alternatives))))
+
+;; Lower scalar intervals to bounded byte data, not a tree of duplicated byte
+;; alternatives. Encoding widths and the surrogate gap are still grammar data;
+;; the runtime operation receives only ordinary byte tuples and alphabets.
+(defn* compact-utf8-interval [(low i64) (high i64)] (-> Code)
+  (let* [segments `[[0 127 1] [128 2047 2] [2048 55295 3] [57344 65535 3] [65536 1114111 4]]
+        alternatives (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len segments)) (break)
+      (let* [segment (get segments (load index)) floor (p/code-int (get segment 0))
+            ceiling (p/code-int (get segment 1)) width (p/code-int (get segment 2))
+            a (if (> low floor) low floor) b (if (< high ceiling) high ceiling)]
+        (if (<= a b)
+          (if (= width 1) (p/code-list-push! alternatives `(range ~a ~b))
+            (let* [lower (utf8-bytes a width) upper (utf8-bytes b width)
+                  minimum (filled-tail lower 0 128) maximum (filled-tail upper 0 191)]
+              (p/code-list-push! alternatives
+                `(byte-interval ~(p/bytes->str lower) ~(p/bytes->str upper)
+                   ~(p/bytes->str minimum) ~(p/bytes->str maximum))))) 0)
+        (set! index (+ (load index) 1)))))
+    `(choice ~@(p/code-list-done alternatives))))
+
+(defn* flatten-choice! [(expression Code) (children CodeBuilder)] (-> i64)
+  (if (symbol? (get expression 0) "choice")
+    (let* [(mut index) 1]
+      (loop (if (>= (load index) (len expression)) (break)
+        (do (flatten-choice! (get expression (load index)) children)
+            (set! index (+ (load index) 1))))))
+    (p/code-list-push! children expression)) 0)
+
+(defn* interval-leaf? [(expression Code)] (-> bool)
+  (or (symbol? (get expression 0) "range")
+      (and (symbol? (get expression 0) "byte-interval")
+           (<= (len (p/code-str (get expression 1))) 255))))
+
+(defn* append-interval! [(expression Code) (bytes CodeBuilder)] (-> i64)
+  (if (symbol? (get expression 0) "range")
+    (do (p/code-list-push! bytes `1)
+        (p/code-list-push! bytes (get expression 1))
+        (p/code-list-push! bytes (get expression 2))
+        (p/code-list-push! bytes `0) (p/code-list-push! bytes `255))
+    (let* [width (len (p/code-str (get expression 1))) (mut tuple) 1]
+      (p/code-list-push! bytes `~width)
+      (loop (if (> (load tuple) 4) (break)
+        (let* [value (p/code-str (get expression (load tuple))) (mut index) 0]
+          (loop (if (>= (load index) width) (break)
+            (do (p/code-list-push! bytes `~(cast i64 (get value (load index))))
+                (set! index (+ (load index) 1)))))
+          (set! tuple (+ (load tuple) 1))))))) 0)
+
+;; Flatten associative choices and pack consecutive byte-interval alternatives.
+;; Ordinary one-byte classes keep their specialized byte-set lowering. Rule
+;; calls and captures are boundaries, so no resource behavior is skipped.
+(defn* pack-choice [(expression Code)] (-> Code)
+  (let* [flat (p/code-list-new) result (p/code-list-new) (mut index) 0]
+    (flatten-choice! expression flat)
+    (let* [children (p/code-list-done flat)]
+      (loop (if (>= (load index) (len children)) (break)
+        (if (interval-leaf? (get children (load index)))
+          (let* [start (load index) (mut multibyte) false]
+            (loop (if (>= (load index) (len children)) (break)
+              (if (not (interval-leaf? (get children (load index)))) (break)
+                (do (if (symbol? (get (get children (load index)) 0) "byte-interval")
+                      (set! multibyte true) 0)
+                    (set! index (+ (load index) 1))))))
+            (if (and (load multibyte) (> (- (load index) start) 1))
+              (let* [bytes (p/code-list-new) (mut at) start]
+                (loop (if (>= (load at) (load index)) (break)
+                  (do (append-interval! (get children (load at)) bytes)
+                      (set! at (+ (load at) 1)))))
+                (p/code-list-push! result `(byte-choices ~(p/bytes->str `[~@(p/code-list-done bytes)]))))
+              (let* [(mut at) start]
+                (loop (if (>= (load at) (load index)) (break)
+                  (do (p/code-list-push! result (get children (load at)))
+                      (set! at (+ (load at) 1))))))))
+          (do (p/code-list-push! result (get children (load index)))
+              (set! index (+ (load index) 1))))))
+    `(choice ~@(p/code-list-done result)))))
+
+(defn* lower-expression [(expression Code)] (-> Code)
+  (let* [op (get expression 0)]
+    (if (symbol? op "utf8-range")
+        (compact-utf8-interval (p/code-int (get expression 1))
+                       (p/code-int (get expression 2)))
+        (if (or (symbol? op "seq")
+                (symbol? op "choice")
+                (symbol? op "many")
+                (symbol? op "some")
+                (symbol? op "opt")
+                (symbol? op "not")
+                (symbol? op "ahead"))
+            (let* [children (p/code-list-new)
+                  (mut index) 1]
+              (loop (if (>= (load index) (len expression))
+                        (break)
+                        (do
+                          (p/code-list-push! children
+                                             (lower-expression (get expression
+                                                                    (load index))))
+                          (set! index (+ (load index) 1)))))
+              (let* [lowered `(~op ~@(p/code-list-done children))]
+                (if (symbol? op "choice") (pack-choice lowered) lowered)))
+            expression))))
+
+(defn* lower-selected-rules [(rules Code) (reachable Code)] (-> Code)
+  (let* [result (p/code-list-new)
+        (mut index) 0]
+    (loop (if (>= (load index) (len rules))
+              (break)
+              (let* [rule (get rules (load index))]
+                (p/code-list-push! result
+                                   `(~(get rule 0)
+                                     ~(if (or (= (len reachable) 0)
+                                              (= (p/code-int (get reachable (load index))) 1))
+                                        (lower-expression (get rule 1))
+                                        (get rule 1))))
+                (set! index (+ (load index) 1)))))
+    `[~@(p/code-list-done result)]))
+
+;; Preserve the public full-lowering operation for grammar tooling.
+(defn* lower-rules [(rules Code)] (-> Code)
+  (lower-selected-rules rules `[]))
+
+;; Reachability changes lowering/emission only. Validation and declared CST rule ids
+;; still cover the complete supplied grammar, including unreachable rules.
+(defn* collect-reachable! [(expression Code) (rules Code)
+                          (flags (ptr (ArrayList u8))) (pending (ptr (ArrayList i64)))] (-> i64)
+  (if (symbol? (get expression 0) "ref")
+    (let* [index (rule-index rules (get expression 1))]
+      (if (= (get (load flags) index) (cast u8 0))
+        (do (set! flags index (cast u8 1)) (push! pending index)) 0))
+    (let* [(mut index) 1]
+      (loop (if (>= (load index) (len expression)) (break)
+        (do (if (p/code-list? (get expression (load index)))
+              (collect-reachable! (get expression (load index)) rules flags pending) 0)
+            (set! index (+ (load index) 1))))))) 0)
+
+(defn* reachable-flags [(rules Code) (roots Code)] (-> Code)
+  (let* [(mut flags) (ArrayList::new [u8] (malloc-allocator))
+        (mut pending) (ArrayList::new [i64] (malloc-allocator))
+        result (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len rules)) (break)
+      (do (push! (mut flags) (cast u8 0)) (set! index (+ (load index) 1)))))
+    (set! index 0)
+    (loop (if (>= (load index) (len roots)) (break)
+      (let* [root (rule-index rules (get roots (load index)))]
+        (if (= (get flags root) (cast u8 0))
+          (do (set! (mut flags) root (cast u8 1)) (push! (mut pending) root)) 0)
+        (set! index (+ (load index) 1)))))
+    (set! index 0)
+    (loop (if (>= (load index) (len pending)) (break)
+      (do (collect-reachable! (get (get rules (get pending (load index))) 1)
+                             rules (mut flags) (mut pending))
+          (set! index (+ (load index) 1)))))
+    (set! index 0)
+    (loop (if (>= (load index) (len flags)) (break)
+      (do (p/code-list-push! result `~(cast i64 (get flags (load index))))
+          (set! index (+ (load index) 1)))))
+    (free! (mut pending)) (free! (mut flags))
+    `[~@(p/code-list-done result)]))
+
+(defn* valid-roots? [(rules Code) (start Code) (roots Code)] (-> bool)
+  (if (not (and (p/code-vector? roots) (> (len roots) 0)))
+    (do (reject roots "parser roots must be a nonempty vector of rule names") false)
+    (let* [(mut index) 0 (mut valid) true (mut includes-start) false]
+      (loop (if (>= (load index) (len roots)) (break)
+        (let* [root (get roots (load index))]
+          (if (not (p/code-sym? root))
+            (do (reject root "parser root must name a defined rule") (set! valid false))
+            (if (< (rule-index rules root) 0)
+              (do (reject root "parser root must name a defined rule") (set! valid false))
+              (if (= (p/code-sym root) (p/code-sym start)) (set! includes-start true) 0)))
+          (set! index (+ (load index) 1)))))
+      (if (not (load includes-start))
+        (do (reject roots "parser roots must include the start rule") (set! valid false)) 0)
+      (load valid))))
+
+;; Only recognition rules use this protocol. Capturing parsers retain their
+;; node/capacity entry protocol. All named calls still spend exactly one depth
+;; unit, including failed FIRST guards and calls inside predicates.
+(defn* selected-root? [(name Code) (roots Code)] (-> bool)
+  (let* [(mut index) 0 (mut found) false]
+    (loop (if (or (>= (load index) (len roots)) (load found)) (break)
+      (do (if (= (p/code-sym name) (p/code-sym (get roots (load index)))) (store! found true) 0)
+          (set! index (+ (load index) 1))))) (load found)))
+(defn* compile-recognition-rule [(parser Code) (rule Code) (rules Code)
+                                 (internal Code) (inline-code Code) (roots Code) (runs Code)] (-> Code)
+  (let* [state (p/fresh-identifier "state") depth (p/fresh-identifier "depth")
+         limit (p/fresh-identifier "limit") start (p/fresh-identifier "start")
+         matched (p/fresh-identifier "matched") name (get rule 0)
+         context `(byte-run-context ~runs (recognition-depth ~internal (+ ~depth 1) ~limit) ~rules)]
+    `(do
+      ~@(if (selected-root? name roots)
+          `[(defn* ~(function-name parser name) :inline (Always) [(~state (ptr experiments.parser-generator.runtime.State))] (-> bool)
+              (~(function-name internal name) ~state (.depth ~state) (.depth-limit ~state)))] `[])
+      (defn* ~(function-name internal name) ~@inline-code
+        [(~state (ptr experiments.parser-generator.runtime.State)) (~depth i64) (~limit i64)] (-> bool)
+        (let* [~start (.position ~state)]
+          (cond (!= (.fatal ~state) experiments.parser-generator.runtime.OK) false
+                (>= ~depth ~limit)
+                  (do (set! (.farthest ~state) ~start) (set! (.fatal ~state) experiments.parser-generator.runtime.DEPTH) false)
+                :else
+                  (let* [~matched ~(compile-expression (recognition-choices (get rule 1) rules) context state)]
+                    (if (and ~matched (= (.fatal ~state) experiments.parser-generator.runtime.OK)) true
+                      (do (set! (.position ~state) ~start) false)))))))))
+
+;; Keep the actual generated rules for both cost planning and final emission.
+;; The planner never needs a second temporary copy of each parser body.
+(defn* compile-recognition-rules [(parser Code) (rules Code) (internal Code)
+                                  (roots Code) (runs Code) (reachable Code)] (-> (ArrayList Code))
+  (let* [(mut compiled) (ArrayList::new [Code] (malloc-allocator)) (mut i) 0]
+    (loop (if (>= (load i) (len rules)) (break)
+      (do (push! (mut compiled)
+            (if (= (p/code-int (get reachable (load i))) 1)
+              (compile-recognition-rule parser (get rules (load i)) rules internal `[] roots runs) `[]))
+          (set! i (+ (load i) 1)))))
+    (load compiled)))
+
+(defn* apply-rule-inline [(compiled Code) (inline-code Code)] (-> Code)
+  (if (= (len inline-code) 0) compiled
+    (let* [forms (p/code-list-new) (mut i) 1
+          rule (get compiled (- (len compiled) 1)) tail (p/code-list-new) (mut j) 2]
+      (loop (if (>= (load i) (- (len compiled) 1)) (break)
+        (do (p/code-list-push! forms (get compiled (load i))) (set! i (+ (load i) 1)))))
+      (loop (if (>= (load j) (len rule)) (break)
+        (do (p/code-list-push! tail (get rule (load j))) (set! j (+ (load j) 1)))))
+      `(do ~@(p/code-list-done forms)
+           (~(get rule 0) ~(get rule 1) ~@inline-code ~@(p/code-list-done tail))))))
+
+;; Internal emitter: callers validate source rules before lowering once.
+(defn* compile-lowered-parser-roots [(name Code) (start Code) (rules Code)
+                                    (capture bool) (roots Code) (reachable Code)]
+  (-> Code)
+  (let* [definitions (p/code-list-new)
+                (mut run-pool) (ArrayList::new [Code] (malloc-allocator))
+                internal (p/fresh-identifier "recognition-rules")
+                (mut i) 0]
+            (if (>= (p/code-int (simd/native-vector-bytes)) 16)
+              (loop (if (>= (load i) (len rules)) (break)
+                (do (if (= (p/code-int (get reachable (load i))) 1)
+                      (collect-runs! (get (get rules (load i)) 1) (mut run-pool) (if capture `[] rules)) 0)
+                    (set! i (+ (load i) 1))))) 0)
+            (let* [runs-list (p/code-list-new) (mut n) 0]
+              (loop (if (>= (load n) (len run-pool)) (break)
+                (let* [entry (get run-pool (load n))]
+                  (p/code-list-push! runs-list entry)
+                  (if (= (p/code-int (get entry 6)) 1)
+                    (p/code-list-push! definitions
+                      (byte-simd/define-shape-run (get (get entry 1) 0)
+                        (p/code-int (get entry 3)) (p/code-int (get entry 4)))) 0)
+                  (if (= (p/code-int (get entry 7)) 1)
+                    (p/code-list-push! definitions
+                      (byte-simd/define-shape-predicate (get (get entry 1) 1)
+                        (p/code-int (get entry 3)) (p/code-int (get entry 4)))) 0)
+                  (set! n (+ (load n) 1)))))
+              (let* [runs `[~@(p/code-list-done runs-list)]]
+              (free! (mut run-pool))
+            (let* [flags (nullable-flags rules)
+                  left-safe (left-resolved-flags rules flags)
+                  (mut compiled) (if capture (ArrayList::new [Code] (malloc-allocator))
+                                 (compile-recognition-rules name rules internal roots runs reachable))
+                  costs (if capture `[] (selected-expansion-costs rules reachable (load compiled)))
+                  uses (if capture `[] (expanded-rule-use-counts rules reachable roots costs))]
+              (store! i 0)
+              (loop (if (>= (load i) (len rules))
+                        (break)
+                        (let* [rule (get rules (load i))]
+                          (if (= (p/code-int (get left-safe (load i))) 0)
+                              (reject (get rule 1)
+                                      "left recursion: rule can call itself before consuming input")
+                              0)
+                          (check-repetitions (get rule 1) rules flags)
+                          (let* [state (p/fresh-identifier "state")
+                                index (p/fresh-identifier "index")
+                                inline-code
+                                  (if capture
+                                      `()
+                                      (let* [cost
+                                              (p/code-int (get costs (load i)))]
+                                        (if (and (> cost 0)
+                                                 (<= cost (/ INLINE-GRAMMAR-BUDGET
+                                                      (let* [count (p/code-int (get uses (load i)))]
+                                                        (if (> count 0) count 1)))))
+                                            `(:inline (Always))
+                                            `())))]
+                            (p/code-list-push! definitions
+                                               `(const ~(rule-constant name
+                                                                       (get rule
+                                                                            0))
+                                                       i64
+                                                       ~(load i)))
+                            (if (= (p/code-int (get reachable (load i))) 1)
+                            (p/code-list-push! definitions
+                                               (if capture
+                                                   `(defn* ~(function-name name
+                                                                          (get rule
+                                                                               0)) [(~state (ptr experiments.parser-generator.runtime.State))]
+                                                      (-> bool)
+                                                      (let* [~index
+                                                              (experiments.parser-generator.runtime.enter! ~state
+                                                                              ~(load i))]
+                                                        (if (< ~index 0)
+                                                            false
+                                                            (experiments.parser-generator.runtime.leave! ~state
+                                                                            ~index
+                                                                            ~(compile-expression (get rule
+                                                                                                      1)
+                                                                                                 `(byte-run-context ~runs ~name)
+                                                                                                 state)))))
+                                                   (apply-rule-inline (get compiled (load i)) inline-code))) 0))
+                          (set! i (+ (load i) 1)))))
+              (free! (mut compiled)))
+            (let* [source (p/fresh-identifier "source")
+                  nodes (p/fresh-identifier "nodes")
+                  capacity (p/fresh-identifier "capacity")
+                  limit (p/fresh-identifier "limit")
+                  state (p/fresh-identifier "state")
+                  position (p/fresh-identifier "position")
+                  matched (p/fresh-identifier "matched")]
+              (p/code-list-push! definitions
+                                 (if capture
+                                     `(defn* ~name [(~source (slice u8))
+                                                   (~nodes (ptr experiments.parser-generator.runtime.Node))
+                                                   (~capacity i64)
+                                                   (~limit i64)]
+                                        (-> experiments.parser-generator.runtime.Result)
+                                        (let* [(mut ~state)
+                                                (experiments.parser-generator.runtime.State
+                                                  :source ~source
+                                                  :position 0
+                                                  :nodes ~nodes
+                                                  :count 0
+                                                  :capacity ~capacity
+                                                  :farthest 0
+                                                  :fatal experiments.parser-generator.runtime.OK
+                                                  :depth 0
+                                                  :depth-limit ~limit)
+                                              ~matched
+                                                (and (~(function-name name
+                                                                      start) ~state)
+                                                     (experiments.parser-generator.runtime.end! ~state))]
+                                          (experiments.parser-generator.runtime.result ~state ~matched)))
+                                     `(defn* ~name :inline (Always) [(~source (slice u8))
+                                                                    (~position i64)
+                                                                    (~limit i64)]
+                                        (-> experiments.parser-generator.runtime.Result)
+                                        (if (or (< ~position 0)
+                                                (> ~position (len ~source)))
+                                            (experiments.parser-generator.runtime.Result
+                                              :ok false
+                                              :consumed ~position
+                                              :count 0
+                                              :error experiments.parser-generator.runtime.POSITION
+                                              :offset ~position)
+                                            (let* [(mut ~state)
+                                                    (experiments.parser-generator.runtime.State
+                                                      :source ~source
+                                                      :position ~position
+                                                      :nodes
+                                                        (p/cast (ptr experiments.parser-generator.runtime.Node)
+                                                                0)
+                                                      :count 0
+                                                      :capacity 0
+                                                      :farthest ~position
+                                                      :fatal experiments.parser-generator.runtime.OK
+                                                      :depth 0
+                                                      :depth-limit ~limit)
+                                                  ~matched
+                                                    (~(function-name name start) ~state)]
+                                              (experiments.parser-generator.runtime.result ~state ~matched)))))))
+            `(do ~@(p/code-list-done definitions))))))
+
+(defn* compile-parser-roots [(name Code)
+                      (start Code)
+                      (source-rules Code)
+                      (capture bool) (roots Code)]
+  (-> Code)
+  (if (not (and (p/code-sym? name)
+                (p/code-sym? start)
+                (p/code-vector? source-rules)
+                (> (len source-rules) 0)))
+      (do
+        (reject name "define-parser expects NAME START [(RULE EXPRESSION) ...]")
+        `(do))
+      (if (not (and (validate-rule-set source-rules start)
+                    (valid-roots? source-rules start roots)))
+          `(do)
+          (let* [reachable (reachable-flags source-rules roots)
+                 rules (lower-selected-rules source-rules reachable)]
+            (compile-lowered-parser-roots name start rules capture roots reachable)))))
+
+(defn* compile-parser [(name Code) (start Code) (rules Code) (capture bool)] (-> Code)
+  (compile-parser-roots name start rules capture `[~start]))
+
+(defn* define-parser [(name Code) (start Code) (rules Code)] (-> Code)
+  (compile-parser name start rules true))
+
+(defn* define-recognizer [(name Code) (start Code) (rules Code)] (-> Code)
+  (compile-parser name start rules false))
+
+
+;; Recognizer-only acceleration for mixed repeats. A fast byte belongs to a
+;; proven one-byte alternative and to no competing alternative's FIRST set.
+;; Named-rule depth is guarded conservatively; a low budget executes the
+;; original rule instead, preserving the exact resource failure and offset.
+(defn* resolved-first-class [(expression Code) (rules Code) (fuel i64)] (-> Code)
+  (if (<= fuel 0) `(unknown)
+    (let [op (get expression 0)]
+      (cond (symbol? op "ref")
+              (resolved-first-class (get (get rules (rule-index rules (get expression 1))) 1) rules (- fuel 1))
+            (or (symbol? op "seq") (symbol? op "some") (symbol? op "ahead"))
+              (if (> (len expression) 1) (resolved-first-class (get expression 1) rules (- fuel 1)) `(unknown))
+            (symbol? op "choice")
+              (let [out (p/code-list-new) (mut known) true]
+                (for index (range 1 (len expression))
+                  (let [first (resolved-first-class (get expression index) rules (- fuel 1))]
+                    (if (symbol? (get first 0) "unknown") (set! known false) (p/code-list-push! out first))))
+                (if (load known) `(choice ~@(p/code-list-done out)) `(unknown)))
+            :else (first-byte-class expression)))))
+(defn* mixed-byte-class [(expression Code) (rules Code) (fuel i64)] (-> Code)
+  (if (<= fuel 0) `[]
+    (let [op (get expression 0)]
+      (cond (byte-class? expression) expression
+            (symbol? op "ref") (mixed-byte-class (get (get rules (rule-index rules (get expression 1))) 1) rules (- fuel 1))
+            (symbol? op "choice")
+              (let [allowed (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+                    excluded (p/cast (ptr u8) (p/alloc-stack (array u8 256)))
+                    out (p/code-list-new) (mut known) true (mut at) 0]
+                (clear-membership! allowed) (clear-membership! excluded)
+                (for index (range 1 (len expression))
+                  (let [child (get expression index)]
+                    (if (byte-class? child) (add-class-membership! child allowed)
+                      (let [first (resolved-first-class child rules fuel)]
+                        (if (symbol? (get first 0) "unknown") (do (set! known false) 0)
+                          (add-class-membership! first excluded))))))
+                (if (not (load known)) `[]
+                  (do
+                    (loop (if (>= (load at) 256) (break)
+                      (if (and (!= (load (p/index allowed (load at))) (cast u8 0)) (= (load (p/index excluded (load at))) (cast u8 0)))
+                        (let [start (load at)]
+                          (set! at (+ (load at) 1))
+                          (loop (if (or (>= (load at) 256)
+                            (= (load (p/index allowed (load at))) (cast u8 0)) (!= (load (p/index excluded (load at))) (cast u8 0))) (break)
+                              (set! at (+ (load at) 1))))
+                          (p/code-list-push! out `(range ~start ~(- (load at) 1))))
+                        (set! at (+ (load at) 1)))))
+                    (let [ranges (p/code-list-done out)]
+                      (if (> (len ranges) 0) `(choice ~@ranges) `[])))))
+            :else `[]))))
+(defn* maximum-reference-depth [(expression Code) (rules Code) (fuel i64)] (-> i64)
+  (if (<= fuel 0) -1
+    (if (symbol? (get expression 0) "ref")
+      (let [child (maximum-reference-depth (get (get rules (rule-index rules (get expression 1))) 1) rules (- fuel 1))]
+        (if (< child 0) -1 (+ child 1)))
+      (let [(mut maximum) 0]
+        (for index (range 1 (len expression))
+          (let [child (get expression index)]
+            (if (and (p/code-list? child) (> (len child) 0))
+              (let [depth (maximum-reference-depth child rules fuel)]
+                (if (or (< depth 0) (< (load maximum) 0)) (set! maximum -1)
+                  (if (> depth (load maximum)) (set! maximum depth) 0))) 0)))
+        (load maximum)))))
+(defn* mixed-repeat-plan [(expression Code) (rules Code)] (-> Code)
+  (let [class (mixed-byte-class expression rules (+ (len rules) 1))]
+    (if (= (len class) 0) `[]
+      (let [depth (maximum-reference-depth expression rules (+ (len rules) 1))]
+        (if (< depth 0) `[] `[~class ~depth])))))
+(defn* compile-mixed-repeat [(expression Code) (parser Code) (state Code) (plan Code)] (-> Code)
+  (let [iterations (p/fresh-identifier "mixed-iterations") before (p/fresh-identifier "mixed-before") nodes (p/fresh-identifier "mixed-nodes")
+        skipped (p/fresh-identifier "mixed-skipped") base (base-context parser) class (get plan 0) depth (get plan 1)]
+    `(let [(mut ~iterations) 0]
+      (loop
+        (if (and (= (.fatal ~state) experiments.parser-generator.runtime.OK) (<= (+ ~(get base 2) ~depth) ~(get base 3)))
+          (let [~before (.position ~state)]
+            ~(compile-context-byte-run class parser state false)
+            (set! ~iterations (+ (load ~iterations) (- (.position ~state) ~before)))) 0)
+        (let [~before (.position ~state) ~nodes (.count ~state)]
+          (if ~(compile-expression (get expression 1) parser state)
+            (set! ~iterations (+ (load ~iterations) 1))
+            (do (set! (.position ~state) ~before) (set! (.count ~state) ~nodes) (break)))))
+      (and (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+        ~(if (symbol? (get expression 0) "some") `(> (load ~iterations) 0) `true)))))

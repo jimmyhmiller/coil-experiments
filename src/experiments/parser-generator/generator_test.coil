@@ -1,0 +1,228 @@
+(module experiments.parser-generator.generator-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.generator" :use [define-parser])
+(import "experiments.parser-generator.runtime" :as runtime)
+
+(define-parser parse-sample
+               start
+               [(start (seq (ref word) (lit ":") (some (range 48 57))))
+                (word (some (range 97 122)))])
+
+(deftest test-generated-rules-consume-and-build-tree
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 32)))
+        result (parse-sample "hello:123" nodes 32 128)]
+    (assert (.ok result))
+    (assert (= (.consumed result) 9))
+    (assert (= (.count result) 2))
+    (assert (= (.rule (p/index nodes 0)) parse-sample-rule-start))
+    (assert (= (.next (p/index nodes 0)) 2))
+    (assert (= (.start (p/index nodes 1)) 0))
+    (assert (= (.end (p/index nodes 1)) 5))))
+
+(define-parser parse-backtracking
+               start
+               [(start (choice (seq (ref abandoned) (lit "!"))
+                               (seq (ref kept) (lit "?"))))
+                (abandoned (lit "abc"))
+                (kept (lit "abc"))])
+
+(define-parser parse-lookahead
+               start
+               [(start (seq (ahead (ref probe)) (not (lit "z")) (ref kept)))
+                (probe (lit "abc"))
+                (kept (lit "abc"))])
+
+(define-parser parse-optional
+               start
+               [(start (seq (opt (seq (ref abandoned) (lit "!"))) (ref kept)))
+                (abandoned (lit "abc"))
+                (kept (lit "abc"))])
+
+(define-parser parse-recursive
+               start
+               [(start (choice (seq (lit "(") (ref start) (lit ")")) (lit "x")))])
+
+(define-parser parse-repeated
+               start
+               [(start (seq (many (seq (ref item) (lit ","))) (ref item)))
+                (item (some (range 97 122)))])
+
+(define-parser parse-binary
+               start
+               [(start (seq (range 0 0) (range 255 255) (end)))])
+
+(deftest test-choice-restores-cursor-and-discards-abandoned-nodes
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        result (parse-backtracking "abc?" nodes 16 128)]
+    (assert (.ok result))
+    (assert (= (.count result) 2))
+    (assert (= (.rule (p/index nodes 1)) parse-backtracking-rule-kept))
+    (assert (= (.next (p/index nodes 0)) 2))))
+
+(deftest test-lookahead-does-not-retain-nodes-or-consume-input
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        result (parse-lookahead "abc" nodes 16 128)]
+    (assert (.ok result))
+    (assert (= (.count result) 2))
+    (assert (= (.rule (p/index nodes 1)) parse-lookahead-rule-kept))
+    (assert (= (.start (p/index nodes 1)) 0))))
+
+(deftest test-optional-rolls-back-a-partially-matched-sequence
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        result (parse-optional "abc" nodes 16 128)]
+    (assert (.ok result))
+    (assert (= (.count result) 2))
+    (assert (= (.rule (p/index nodes 1)) parse-optional-rule-kept))))
+
+(deftest test-repetition-discards-failed-final-iteration
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        result (parse-repeated "a,bb,ccc" nodes 16 128)]
+    (assert (.ok result))
+    (assert (= (.count result) 4))
+    (assert (= (.start (p/index nodes 3)) 5))
+    (assert (= (.end (p/index nodes 3)) 8))))
+
+(deftest test-capacity-failure-cannot-be-swallowed-by-choice
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        result (parse-backtracking "abc?" nodes 1 128)]
+    (assert (not (.ok result)))
+    (assert (= (.error result) runtime/CAPACITY))
+    (assert (= (.count result) 0))))
+
+(deftest test-recursion-limit-reports-a-resource-error
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        result (parse-recursive "(((x)))" nodes 16 2)]
+    (assert (not (.ok result)))
+    (assert (= (.error result) runtime/DEPTH))))
+
+(deftest test-entire-input-is-required-and-failure-offset-is-preserved
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 16)))
+        trailing (parse-sample "hello:123!" nodes 16 128)
+        missing (parse-sample "hello:" nodes 16 128)]
+    (assert (not (.ok trailing)))
+    (assert (= (.offset trailing) 9))
+    (assert (not (.ok missing)))
+    (assert (= (.offset missing) 6))))
+
+(deftest test-byte-grammar-supports-nul-and-high-bytes
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))
+        bytes (p/alloc-stack (array u8 2))]
+    (store! (p/index bytes 0) (cast u8 0))
+    (store! (p/index bytes 1) (cast u8 255))
+    (let [result
+            (parse-binary (slice::new [u8] (p/cast (ptr u8) bytes) 2)
+                          nodes
+                          4
+                          128)]
+      (assert (.ok result)))))
+
+;; The same grammar template is instantiated with different syntax. No runtime
+;; selection or generator edit is involved. Removed spellings must reject.
+(defn define-delimited [(name Code) (open Code) (close Code) (separator Code)]
+  (-> Code)
+  `(define-parser ~name
+                  root
+                  [(root (seq (lit ~open)
+                              (ref item)
+                              (many (seq (lit ~separator) (ref item)))
+                              (lit ~close)))
+                   (item (some (range 97 122)))]))
+
+(define-delimited parse-brackets "[" "]" ",")
+
+(define-delimited parse-words "begin " " end" " then ")
+
+(deftest test-changing-grammar-changes-generated-language
+  (let [nodes
+          (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 32)))]
+    (assert (.ok (parse-brackets "[a,b]" nodes 32 128)))
+    (assert (not (.ok (parse-brackets "begin a then b end" nodes 32 128))))
+    (assert (.ok (parse-words "begin a then b end" nodes 32 128)))
+    (assert (not (.ok (parse-words "[a,b]" nodes 32 128))))))
+
+(define-parser parse-ordered-first
+               root
+               [(root (seq (choice (lit "a") (lit "ab")) (lit "c")))])
+
+(define-parser parse-ordered-second
+               root
+               [(root (seq (choice (lit "ab") (lit "a")) (lit "c")))])
+
+(deftest test-ordered-choice-is-peg-choice-not-longest-match
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))]
+    (assert (not (.ok (parse-ordered-first "abc" nodes 4 128))))
+    (assert (.ok (parse-ordered-second "abc" nodes 4 128)))))
+
+(define-parser parse-negative
+               root
+               [(root (seq (not (lit "bad")) (some (any))))])
+
+(deftest test-negative-lookahead-rejects-a-matching-prefix
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))]
+    (assert (.ok (parse-negative "good" nodes 4 128)))
+    (assert (not (.ok (parse-negative "badger" nodes 4 128))))))
+
+(define-parser parse-predicate-offset
+               root
+               [(root (seq (lit "abc") (not (lit "x"))))])
+
+(define-parser parse-positive-offset
+               root
+               [(root (seq (lit "abc") (ahead (lit "x"))))])
+
+(define-parser parse-empty root [(root (seq (opt (lit "a")) (lit "")))])
+
+(deftest test-failing-predicates-report-their-current-input-position
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))
+        negative (parse-predicate-offset "abcx" nodes 4 128)
+        positive (parse-positive-offset "abcy" nodes 4 128)]
+    (assert (not (.ok negative)))
+    (assert (= (.offset negative) 3))
+    (assert (not (.ok positive)))
+    (assert (= (.offset positive) 3))))
+
+(deftest test-empty-literal-and-empty-input-are-supported
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))]
+    (assert (.ok (parse-empty "" nodes 4 128)))
+    (assert (.ok (parse-empty "a" nodes 4 128)))
+    (assert (not (.ok (parse-empty "b" nodes 4 128))))))
+
+(deftest test-capacity-and-depth-offsets-point-to-exhaustion
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 4)))
+        capacity (parse-recursive "((x))" nodes 2 128)
+        depth (parse-recursive "((x))" nodes 4 2)]
+    (assert (= (.error capacity) runtime/CAPACITY))
+    (assert (= (.offset capacity) 2))
+    (assert (= (.error depth) runtime/DEPTH))
+    (assert (= (.offset depth) 2))))
+
+(define-parser parse-predicate-capacity
+               root
+               [(root (ahead (seq (lit "abc") (ref probe)))) (probe (lit "x"))])
+
+(define-parser parse-optional-capacity
+               root
+               [(root (opt (seq (lit "abc") (ref probe)))) (probe (lit "x"))])
+
+(define-parser parse-many-capacity
+               root
+               [(root (many (seq (lit "abc") (ref probe)))) (probe (lit "x"))])
+
+(deftest test-resource-errors-survive-predicate-optional-and-repetition-rollback
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        predicate (parse-predicate-capacity "abcx" nodes 1 128)
+        optional (parse-optional-capacity "abcx" nodes 1 128)
+        repeated (parse-many-capacity "abcx" nodes 1 128)]
+    (assert (= (.error predicate) runtime/CAPACITY))
+    (assert (= (.offset predicate) 3))
+    (assert (= (.error optional) runtime/CAPACITY))
+    (assert (= (.offset optional) 3))
+    (assert (= (.error repeated) runtime/CAPACITY))
+    (assert (= (.offset repeated) 3))))

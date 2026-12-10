@@ -1,0 +1,327 @@
+;;; Language-independent linking and compilation of closed grammar records.
+(module experiments.parser-generator.program)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.cursor-observation" :as observation)
+(import "experiments.parser-generator.value-sequence" :as value-sequence)
+(import "experiments.parser-generator.attributed-program" :as attributed)
+(import "experiments.parser-generator.tokenizer" :as tokenizer)
+(import "experiments.parser-generator.generator" :as peg-generator)
+
+(defn* generator-symbol? [(value Code) (name (slice u8))] (-> bool)
+  (and (p/code-sym? value) (= (p/code-sym value) name)))
+
+(defn* generator-form? [(value Code) (name (slice u8))] (-> bool)
+  (and (p/code-list? value) (> (p/code-count value) 0)
+      (generator-symbol? (p/code-nth value 0) name)))
+
+(defn* generator-fail [(at Code) (message (slice u8))] (-> Code)
+  (do (p/report at message) at))
+
+(defn* field-value [(production Code) (name (slice u8))] (-> Code)
+  (let* [(mut i) 2 (mut found) `false (mut present) false]
+    (loop
+      (if (>= (load i) (p/code-count production)) (break)
+        (let* [field (p/code-nth production (load i))]
+          (if (and (p/code-list? field) (= (p/code-count field) 2)
+                   (generator-symbol? (p/code-nth field 0) name))
+              (do (store! found (p/code-nth field 1)) (store! present true) (break))
+            (set! i (+ (load i) 1))))))
+    (if (not (load present))
+        (generator-fail production "generated production is missing a required field")
+      (load found))))
+
+(defn* backend-value [(backend Code) (name (slice u8))] (-> Code)
+  (if (not (p/code-vector? backend))
+      (generator-fail backend "parser backend must be a vector of (role value) bindings")
+    (let* [(mut i) 0 (mut found) `false (mut present) false]
+      (loop
+        (if (>= (load i) (p/code-count backend)) (break)
+          (let* [binding (p/code-nth backend (load i))]
+            (if (and (p/code-list? binding) (= (p/code-count binding) 2)
+                     (generator-symbol? (p/code-nth binding 0) name))
+                (do (store! found (p/code-nth binding 1)) (store! present true) (break))
+              (set! i (+ (load i) 1))))))
+      (if (not (load present))
+          (generator-fail backend (p/code-str "parser backend is missing role: " name))
+        (load found)))))
+
+(defn* backend-default [(backend Code) (name (slice u8)) (fallback Code)] (-> Code)
+  (let* [(mut result) fallback (mut index) 0]
+    (loop (if (>= (load index) (len backend)) (break)
+      (let* [entry (get backend (load index))]
+        (if (generator-symbol? (get entry 0) name) (store! result (get entry 1)) 0)
+        (set! index (+ (load index) 1))))) (load result)))
+
+(defn* validate-generated-if-arities [(value Code)] (-> i64)
+  (if (or (p/code-list? value) (p/code-vector? value))
+      (do
+        (if (and (p/code-list? value) (> (p/code-count value) 0)
+                 (generator-symbol? (p/code-nth value 0) "if")
+                 (!= (p/code-count value) 4))
+            (do
+              (p/report value
+                (p/code-str "generated if arity=" (p/code-count value)))
+              (let* [(mut child) 0]
+                (loop
+                  (if (>= (load child) (p/code-count value)) (break)
+                    (do
+                      (p/report (p/code-nth value (load child))
+                        (p/code-str "generated if child=" (load child)))
+                      (set! child (+ (load child) 1))))))
+              0) 0)
+        (let* [(mut i) 0]
+          (loop
+            (if (>= (load i) (p/code-count value)) (break)
+              (do (validate-generated-if-arities (p/code-nth value (load i)))
+                  (set! i (+ (load i) 1))))))
+        0)
+    0))
+
+(defn* compile-attributed-peek [(backend Code) (peek Code) (state Code)
+                               (distance Code) (byte Code)] (-> Code)
+  (let* [state-type (backend-value backend "state-type")
+        position (backend-value backend "current-position")
+        current-byte (backend-value backend "current-byte")
+        event-position (backend-value backend "event-position")
+        source-byte (backend-value backend "source-byte")]
+    `(defn* ~peek :inline (Always) [(~state (ptr ~state-type))
+                                   (~distance i64) (~byte u8)] (-> bool)
+       (and (>= ~distance 0)
+            (let* [mark (~(backend-value backend "input-shift") ~state
+                         (~(backend-value backend "input-mark") ~state) ~distance)]
+              (and (not (~(backend-value backend "input-end?") ~state mark))
+                   (if (= ~distance 0)
+                       (= (~current-byte ~state) ~byte)
+                       (let* [at (~event-position
+                                  (~(backend-value backend "input-item") ~state mark))]
+                         (and (< (cast i64 at) (.source-size ~state))
+                              (= (cast i64 at)
+                                 (+ (cast i64 (~position ~state)) ~distance))
+                              (= (~source-byte ~state at) ~byte))))))))))
+
+(defn* compile-attributed-source [(backend Code)
+                                 (source Code)
+                                 (report Code)
+                                 (state Code)] (-> Code)
+  (let* [state-type (backend-value backend "state-type")
+        code (p/fresh-identifier "code")
+        offset (p/fresh-identifier "offset")]
+    `(do
+       (defn* ~source :inline (Always) [(~state (ptr ~state-type))]
+         (-> (slice u8))
+         (slice::new [u8] (.source ~state) (.source-size ~state)))
+       (defn* ~report :inline (Always) [(~state (ptr ~state-type))
+                                       (~code i64)
+                                       (~offset i64)] (-> i64)
+         (output input-match-error ~state ~code ~offset)))))
+
+(defn* native-output [(backend Code) (code Code)] (-> Code) code)
+
+(defn* compile-recognizer-output
+  [(backend Code) (policy Code) (name Code) (start Code) (rules Code)] (-> Code)
+  `(~policy ~backend ~(peg-generator/define-recognizer name start rules)))
+
+(defn* stage-recognizer [(backend Code) (name Code) (start Code) (rules Code)] (-> Code)
+  (if (p/code-eq (backend-default backend "eager-generation" `false) `true)
+      (peg-generator/define-recognizer name start rules)
+      `(compile-recognizer-output ~backend ~(backend-default backend "native-lowering" `native-output)
+         ~name ~start ~rules)))
+
+(defn* compile-lexers-output [(backend Code) (policy Code) (goals Code) (rules Code)] (-> Code)
+  `(~policy ~backend ~(tokenizer/define-lexers goals rules)))
+
+(defn* stage-lexers [(backend Code) (goals Code) (rules Code)] (-> Code)
+  (if (p/code-eq (backend-default backend "eager-generation" `false) `true)
+      (tokenizer/define-lexers goals rules)
+      `(compile-lexers-output ~backend ~(backend-default backend "native-lowering" `native-output) ~goals ~rules)))
+
+(defn* backend-has-role? [(backend Code) (name Code)] (-> bool)
+  (let* [(mut i) 0 (mut found) false]
+    (loop (if (or (>= (load i) (len backend)) (load found)) (break)
+      (do (if (= (p/code-sym (get (get backend (load i)) 0)) (p/code-sym name)) (set! found true) 0)
+          (set! i (+ (load i) 1))))) (load found)))
+
+(defn* bind-lexical-families [(backend Code) (productions Code)] (-> Code)
+  (let* [bindings (p/code-list-new) (mut seen) `[] (mut i) 0]
+    (loop (if (>= (load i) (len productions)) (break)
+      (let* [production (get productions (load i))]
+        (if (generator-form? production "lexical-family")
+          (let* [entries `[~@(field-value production "lexers") ~@(field-value production "recognizers")] (mut j) 0]
+            (loop (if (>= (load j) (len entries)) (break)
+              (let* [entry (get entries (load j)) name (get entry 0) (mut k) 0]
+                (loop (if (>= (load k) (len (load seen))) (break)
+                  (do (if (= (p/code-sym name) (p/code-sym (get (load seen) (load k))))
+                        (do (generator-fail name "duplicate lexical family role") 0) 0)
+                      (set! k (+ (load k) 1)))))
+                (set! seen `[~@(load seen) ~name])
+                (if (not (backend-has-role? backend name))
+                  (p/code-list-push! bindings `(~name ~(p/fresh-identifier (p/code-sym name)))) 0)
+                (set! j (+ (load j) 1)))))) 0)
+        (set! i (+ (load i) 1)))))
+    (for production productions
+      (if (generator-form? production "observation-source")
+        (for field `[reader current next]
+          (let [name (field-value production (p/code-sym field))]
+            (for prior (load seen)
+              (if (= (p/code-sym name) (p/code-sym prior)) (do (generator-fail name "duplicate grammar function role") 0) 0))
+            (set! seen `[~@(load seen) ~name])
+            (if (not (backend-has-role? backend name)) (p/code-list-push! bindings `(~name ~(p/fresh-identifier (p/code-sym name)))) 0))) 0))
+    (for production productions
+      (if (or (generator-form? production "attributed-rule") (generator-form? production "entry-rule"))
+        (let [name (field-value production "function")]
+          (for prior (load seen)
+            (if (= (p/code-sym name) (p/code-sym prior))
+              (do (generator-fail name "duplicate grammar function role") 0) 0))
+          (set! seen `[~@(load seen) ~name])
+          (if (not (backend-has-role? backend name))
+            (p/code-list-push! bindings `(~name ~(p/fresh-identifier (p/code-sym name)))) 0)) 0))
+    `[~@(p/code-list-done bindings) ~@backend]))
+
+(defn* compile-observation-source [(backend Code) (production Code)] (-> Code)
+  (let [state (p/fresh-identifier "observation-state") source (p/fresh-identifier "observation-source")]
+    `(do
+      (defn* ~source [(~state (ptr ~(backend-value backend "state-type")))] (-> (slice u8))
+        (slice::new [u8] (.source ~state) (.source-size ~state)))
+      ~(observation/compile
+        (observation/Host :state (backend-value backend "state-type") :view (field-value production "type") :source source
+          :mark (backend-value backend "input-mark") :ended (backend-value backend "input-end?")
+          :item (backend-value backend "input-item") :shift (backend-value backend "input-shift")
+          :point (backend-value backend "event-position") :kind (backend-value backend "event-kind")
+          :line (backend-value backend "event-line-break") :byte (backend-value backend "source-byte"))
+        (backend-value backend (p/code-sym (field-value production "reader")))
+        (backend-value backend (p/code-sym (field-value production "current")))
+        (backend-value backend (p/code-sym (field-value production "next")))))))
+
+(defn* compile-lexical-family [(backend Code) (production Code)] (-> Code)
+  (let* [goals (p/code-list-new) forms (p/code-list-new)
+         lexers (field-value production "lexers") recognizers (field-value production "recognizers") (mut i) 0]
+    (loop (if (>= (load i) (len lexers)) (break)
+      (let* [entry (get lexers (load i))]
+        (p/code-list-push! goals `[~(backend-value backend (p/code-sym (get entry 0))) ~(get entry 1)])
+        (set! i (+ (load i) 1)))))
+    (if (> (len lexers) 0)
+      (p/code-list-push! forms (stage-lexers backend `[~@(p/code-list-done goals)] (field-value production "rules"))) 0)
+    (set! i 0)
+    (loop (if (>= (load i) (len recognizers)) (break)
+      (let* [entry (get recognizers (load i))]
+        (p/code-list-push! forms (stage-recognizer backend
+          (backend-value backend (p/code-sym (get entry 0))) (get entry 1) (get entry 2)))
+        (set! i (+ (load i) 1)))))
+    `(do ~@(p/code-list-done forms))))
+
+(defn* attributed-host [(backend Code)] (-> attributed/Host)
+  (attributed/Host :state-type (backend-value backend "state-type")
+    :operations (value-sequence/CursorOperations
+      :position (backend-value backend "current-position") :expect (backend-default backend "consume-byte" `(unavailable))
+      :peek (if (backend-has-role? backend `current-byte) (p/fresh-identifier "grammar-peek") `(unavailable)) :source (p/fresh-identifier "grammar-source")
+      :report (p/fresh-identifier "grammar-report") :eof (p/fresh-identifier "grammar-eof")
+      :commit (backend-default backend "input-commit-span" `(unavailable)))
+    :healthy (p/fresh-identifier "grammar-healthy") :fail (backend-default backend "fail" `(unavailable))
+    :syntax-code (backend-default backend "expected-error" `experiments.parser-generator.runtime.SYNTAX)))
+
+(defn* attributed-host-definitions [(backend Code) (host attributed/Host)] (-> Code)
+  (let [state (p/fresh-identifier "grammar-state") state-type (.state-type host)
+        distance (p/fresh-identifier "grammar-distance") byte (p/fresh-identifier "grammar-byte")
+        operations (.operations host)]
+    `(do
+      ~@(if (p/code-sym? (.peek operations)) `[~(compile-attributed-peek backend (.peek operations) state distance byte)] `[])
+      ~(compile-attributed-source backend (.source operations) (.report operations) state)
+      (defn* ~(.healthy host) :inline (Always) [(~state (ptr ~state-type))] (-> bool)
+        (= (.error ~state) ~(backend-default backend "ok-error" `0)))
+      (defn* ~(.eof operations) :inline (Always) [(~state (ptr ~state-type))] (-> bool)
+        (~(backend-value backend "input-end?") ~state (~(backend-value backend "input-mark") ~state))))))
+
+(defn* uses-attributed? [(productions Code)] (-> bool)
+  (let [(mut found) false]
+    (for production productions
+      (if (generator-form? production "attributed-rule") (set! found true) 0))
+    (load found)))
+
+(defn* compile-production-body
+  [(source-backend Code) (productions Code)] (-> Code)
+  (let* [backend (bind-lexical-families source-backend productions)
+        definitions (p/code-list-new) (mut i) 0
+          uses-attributed (uses-attributed? productions)
+          host (if uses-attributed (attributed-host backend) (zeroed attributed/Host))]
+    (if uses-attributed (p/code-list-push! definitions (attributed-host-definitions backend host)) 0)
+    (loop
+      (if (>= (load i) (p/code-count productions)) (break)
+        (let* [production (p/code-nth productions (load i))]
+          (cond
+            (generator-form? production "observation-source")
+              (do (p/code-list-push! definitions (compile-observation-source backend production)) 0)
+            (generator-form? production "entry-rule")
+              (do (p/code-list-push! definitions (attributed/compile-entry production backend)) 0)
+            (generator-form? production "attributed-rule")
+              (do (p/code-list-push! definitions (attributed/compile-rule production backend host)) 0)
+            (generator-form? production "lexical-family")
+              (do (p/code-list-push! definitions (compile-lexical-family backend production)) 0)
+            :else
+              (do (generator-fail production "unknown generated production kind") 0))
+          (set! i (+ (load i) 1)))))
+    (let* [forms (p/code-list-done definitions)]
+      `(do ~@forms))))
+
+(defn* compile-production-parser
+  [(source-backend Code) (output-lowering Code) (productions Code)] (-> Code)
+  `(~output-lowering ~source-backend ~(compile-production-body source-backend productions)))
+
+(defn* compile-frontend-parser
+  [(backend Code) (output-lowering Code) (productions Code)] (-> Code)
+  (if (not (p/code-vector? productions))
+      (generator-fail productions "frontend productions must be a vector")
+    (let* [shared-backend (bind-lexical-families backend productions)
+           expansions (p/code-list-new) (mut index) 0]
+      (loop (if (>= (load index) (len productions)) (break)
+        (do (p/code-list-push! expansions
+              `(compile-production-parser ~shared-backend ~output-lowering [~(get productions (load index))]))
+            (set! index (+ (load index) 1)))))
+      `(do ~@(p/code-list-done expansions)))))
+
+(defn* selected-index? [(indices Code) (index i64)] (-> bool)
+  (let [(mut found) false]
+    (for value indices (if (= (p/code-int value) index) (set! found true) 0)) (load found)))
+
+(defn* collect-rule-roles! [(node Code) (out CodeBuilder)] (-> i64)
+  (if (and (generator-form? node "role") (= (len node) 2) (p/code-sym? (get node 1)))
+    (do (p/code-list-push! out (get node 1)) 0)
+    (if (or (p/code-list? node) (p/code-vector? node))
+      (do (for child node (collect-rule-roles! child out)) 0) 0)))
+
+(defn* production-provides? [(production Code) (role Code)] (-> bool)
+  (cond (or (generator-form? production "attributed-rule") (generator-form? production "entry-rule"))
+          (p/code-eq (field-value production "function") role)
+        (generator-form? production "observation-source")
+          (or (p/code-eq (field-value production "reader") role)
+              (p/code-eq (field-value production "current") role) (p/code-eq (field-value production "next") role))
+        (generator-form? production "lexical-family")
+          (let [(mut found) false]
+            (for entry `[~@(field-value production "lexers") ~@(field-value production "recognizers")]
+              (if (p/code-eq (get entry 0) role) (set! found true) 0)) (load found))
+        :else false))
+
+(defn* compile-selected-parser [(backend Code) (output-lowering Code) (productions Code) (names Code)] (-> Code)
+  (if (not (p/code-vector? names)) (generator-fail names "selected production names must be a vector")
+    (let [(mut chosen) `[] (mut changed) true]
+      (for name names
+        (let [(mut found) false]
+          (if (not (p/code-sym? name)) (do (generator-fail name "selected production name must be a symbol") 0)
+            (for index (range 0 (len productions))
+              (if (p/code-eq (get (get productions index) 1) name)
+                (do (if (not (selected-index? (load chosen) index)) (set! chosen `[~@(load chosen) ~index]) 0) (set! found true)) 0)))
+          (if (not (load found)) (do (generator-fail name "unknown selected parser production") 0) 0)))
+      (loop (if (not (load changed)) (break)
+        (let [needed (p/code-list-new)]
+          (set! changed false)
+          (for index (load chosen)
+            (let [production (get productions (p/code-int index))]
+              (collect-rule-roles! production needed)
+              (if (generator-form? production "entry-rule") (p/code-list-push! needed (field-value production "body")) 0)))
+          (for role (p/code-list-done needed)
+            (if (not (backend-has-role? backend role))
+              (for index (range 0 (len productions))
+                (if (and (not (selected-index? (load chosen) index)) (production-provides? (get productions index) role))
+                  (do (set! chosen `[~@(load chosen) ~index]) (set! changed true)) 0)) 0)))))
+      (let [out (p/code-list-new)]
+        (for index (load chosen) (p/code-list-push! out (get productions (p/code-int index))))
+        (compile-frontend-parser backend output-lowering `[~@(p/code-list-done out)])))))

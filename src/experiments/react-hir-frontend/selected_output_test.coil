@@ -1,0 +1,206 @@
+(module experiments.react-hir-frontend.selected-output-test)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.parser-generator" :as generator)
+(import "experiments.react-hir-frontend.output" :as output)
+(import "experiments.react-hir-frontend.frontend" :as frontend)
+(import "experiments.react-hir-frontend.pipeline" :as pipeline)
+(import "experiments.react-hir-frontend.tape" :as tape)
+(import "experiments.react-hir-frontend.event-input" :as event-input)
+(import "experiments.react-hir-frontend.ir" :as ir)
+
+;; A deliberately different output and state layout. This is a subgrammar test,
+;; not a second implementation of number recognition or a full AST backend.
+(defstruct NumberSpan [(kind u16) (start u32) (end u32) (valid bool)])
+
+(defstruct NumberState
+  [(source (ptr u8))
+   (source-size i64)
+   (events (ptr u32))
+   (event-count i64)
+   (event-index i64)
+   (error i64)
+   (error-offset u32)])
+
+(defn event-position [(event u32)] (-> u32)
+  (cast u32 (p/ishr (cast u64 event) (cast u64 3))))
+
+(defn event-at [(state (ptr NumberState)) (index i64)] (-> u32)
+  (load (p/index (.events state) index)))
+
+(defn input-mark [(state (ptr NumberState))] (-> i64)
+  (.event-index state))
+
+(defn input-end? [(state (ptr NumberState)) (mark i64)] (-> bool)
+  (or (< mark 0) (>= mark (.event-count state))))
+
+(defn input-first? [(state (ptr NumberState)) (mark i64)] (-> bool)
+  (<= mark 0))
+
+(defn input-shift [(state (ptr NumberState)) (mark i64) (distance i64)] (-> i64)
+  (cond (or (< mark 0) (> mark (.event-count state))) (.event-count state)
+        (>= distance 0)
+          (if (>= distance (- (.event-count state) mark))
+              (.event-count state) (+ mark distance))
+        (< distance (- 0 mark)) 0
+        :else (+ mark distance)))
+
+(defn position [(state (ptr NumberState))] (-> u32)
+  (if (>= (.event-index state) (.event-count state))
+      (cast u32 (.source-size state))
+      (event-position (load (p/index (.events state) (.event-index state))))))
+
+(defn commit-span! [(state (ptr NumberState)) (end i64)] (-> bool)
+  (if (!= (.error state) 0) false
+      (let [result (event-input/commit-span
+                     (slice::new [u8] (.source state) (.source-size state))
+                     (.events state) (.event-count state) (.event-index state) end 128)]
+        (if (.ok result)
+            (do (set! (.event-index state) (.index result)) true)
+            (do (set! (.error state) (+ 100 (.error result)))
+                (set! (.error-offset state) (cast u32 (.offset result))) false)))))
+
+(defn source-byte [(state (ptr NumberState)) (at u32)] (-> u8)
+  (if (>= (cast i64 at) (.source-size state))
+      (cast u8 0)
+      (load (p/index (.source state) (cast i64 at)))))
+
+(defn advance [(state (ptr NumberState))] (-> i64)
+  (do (set! (.event-index state) (+ (.event-index state) 1)) 0))
+
+(defn fail [(state (ptr NumberState)) (error i64)] (-> NumberSpan)
+  (do
+    (if (= (.error state) 0)
+        (do (set! (.error state) error)
+            (set! (.error-offset state) (position state))) 0)
+    (NumberSpan
+      :kind (cast u16 0)
+      :start (position state)
+      :end (position state)
+      :valid false)))
+
+(defn span-output [(roles Code) (code Code)] (-> Code)
+  `(output/specialize-output [(action source-index [value] (cast i64 value))
+                              (action statement-coordinate [value] (cast u32 value))
+                              (action empty-expression [position]
+                                (NumberSpan :kind (cast u16 0) :start (cast u32 position) :end (cast u32 position) :valid false))
+                              (action with-fast-number
+                                      [state context parse]
+                                      parse)
+                              (action input-match-error [state code offset]
+                                      (do
+                                        (if (= (.error state) 0)
+                                            (do (set! (.error state) code)
+                                                (set! (.error-offset state) (cast u32 offset))) 0)
+                                        0))
+                              (action fast-number-digit [context digit] 0)
+                              (action fast-number-leaf
+                                      [state kind start end context]
+                                      (output leaf state kind start end))
+                              (action word-leaf
+                                      [state kind start end plain]
+                                      (output leaf state kind start end))
+                              (action leaf
+                                      [state kind start end]
+                                      (NumberSpan
+                                        :kind (output-argument kind)
+                                        :start (output-argument start)
+                                        :end (output-argument end)
+                                        :valid true))]
+                             ~roles
+                             ~code))
+
+(generator/define-selected-frontend-parser [(state-type NumberState)
+                                            (expression-result-type NumberSpan)
+                                            (parse-number parse-number-span)
+                                            (current-position position)
+                                            (event-position event-position)
+                                            (event-at event-at)
+    (input-item event-at)
+    (input-mark input-mark)
+    (input-end? input-end?)
+    (input-shift input-shift)
+    (input-first? input-first?)
+    (input-commit-span commit-span!)
+                                            (source-byte source-byte)
+                                            (advance advance)
+                                            (fail fail)
+                                            (expected-error 2)]
+                                           span-output
+                                           [javascript-number])
+
+(defn check-number [(text (slice u8)) (kind u16) (valid bool)] (-> i64)
+  (let [events (p/alloc-stack (array u32 32))
+        state (p/alloc-stack NumberState)
+        scan
+          (pipeline/scan-source-to-parse-tape64 (data text)
+                                                (len text)
+                                                (cast u32 0)
+                                                (p/cast (ptr u32) events)
+                                                (frontend/frontend-initial-state))]
+    (store! state
+            (NumberState
+              :source (data text)
+              :source-size (len text)
+              :events (p/cast (ptr u32) events)
+              :event-count (.count scan)
+              :event-index 0
+              :error 0
+              :error-offset (cast u32 0)))
+    (let [node (parse-number-span state)]
+      (assert (= (.valid node) valid))
+      (if valid
+          (do
+            (assert (= (.kind node) kind))
+            (assert (= (.start node) (cast u32 0)))
+            (assert (= (.end node) (cast u32 (len text))))
+            (assert (= (.error state) 0))
+            (assert (= (.event-index state) (.event-count state))))
+          (assert (= (.error state) 2))))
+    0))
+
+(deftest test-one-grammar-produces-numbers-without-hir-storage
+  (check-number "123" ir/OP-JS-NUMBER true)
+  (check-number "1_234.5e+6" ir/OP-JS-NUMBER true)
+  (check-number ".25" ir/OP-JS-NUMBER true)
+  (check-number "0xff" ir/OP-JS-NUMBER true)
+  (check-number "0b1010_0101n" ir/OP-JS-BIGINT true)
+  (check-number "12345678901234567890n" ir/OP-JS-BIGINT true))
+
+(deftest test-alternate-output-keeps-the-same-number-validation
+  (check-number "1__2" ir/OP-JS-NUMBER false)
+  (check-number "0b2" ir/OP-JS-NUMBER false)
+  (check-number "1e+" ir/OP-JS-NUMBER false)
+  (check-number "1.5n" ir/OP-JS-NUMBER false))
+
+;; A lexical family is explicit grammar data and caller-selected public names.
+;; It can serve unrelated goals without importing any frontend language rules.
+(defn* lexical-output [(roles Code) (code Code)] (-> Code)
+  (output/specialize-output `[] roles code))
+(generator/compile-frontend-parser
+  [(family-word family-word) (family-arrow family-arrow) (family-span family-span)]
+  lexical-output
+  [(lexical-family unrelated-goals
+     (rules [(word (some (range 97 122))) (arrow (lit "->"))])
+     (lexers [[family-word [(emit -7 word)]] [family-arrow [(emit 0 arrow)]]])
+     (recognizers [[family-span root [(root (seq (some (range 97 122)) (end)))]]]))])
+
+(deftest explicit-lexical-family-binds-independent-goals
+  (let [word (family-word "abc->" 0 16) arrow (family-arrow "abc->" 3 16)
+        invalid (family-word "->" 0 16) limited (family-word "abc" 0 0)
+        complete (family-span "abc" 0 16) incomplete (family-span "abc->" 0 16)]
+    (assert (.ok word)) (assert (= (.kind word) -7)) (assert (= (.end word) 3))
+    (assert (.ok arrow)) (assert (= (.kind arrow) 0)) (assert (= (.start arrow) 3)) (assert (= (.end arrow) 5))
+    (assert (not (.ok invalid))) (assert (not (.ok limited)))
+    (assert (.ok complete)) (assert (not (.ok incomplete)))))
+
+(defn* auto-family-output [(roles Code) (code Code)] (-> Code)
+  (let [word (generator/backend-value roles "auto-word")]
+    `(do ~(output/specialize-output `[] roles code)
+      (deftest lexical-family-generates-hygienic-shared-role-bindings
+        (let [token (~word "abc!" 0 16)]
+          (assert (.ok token)) (assert (= (.kind token) 9)) (assert (= (.end token) 3)))))))
+(generator/compile-frontend-parser [] auto-family-output
+  [(lexical-family automatic-names
+     (rules [(word (some (range 97 122)))])
+     (lexers [[auto-word [(emit 9 word)]]])
+     (recognizers []))])

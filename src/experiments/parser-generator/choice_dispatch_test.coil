@@ -1,0 +1,163 @@
+(module experiments.parser-generator.choice-dispatch-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.generator"
+        :use
+        [define-parser define-recognizer])
+(import "experiments.parser-generator.runtime" :as runtime)
+
+(define-recognizer directed
+                   root
+                   [(root (choice (seq (lit "a") (lit "bc"))
+                                  (seq (some (range 48 57)) (lit "!"))
+                                  (seq (lit "\\") (any))))])
+
+;; Rule calls intentionally force ordinary ordered choice. Comparing the two
+;; checks rollback and farthest diagnostics, not just language acceptance.
+(define-recognizer ordinary
+                   root
+                   [(root (choice (ref letters) (ref digits) (ref escaped)))
+                    (letters (seq (lit "a") (lit "bc")))
+                    (digits (seq (some (range 48 57)) (lit "!")))
+                    (escaped (seq (lit "\\") (any)))])
+
+(define-parser directed-tree
+               root
+               [(root (choice (seq (lit "a") (lit "bc"))
+                              (seq (some (range 48 57)) (lit "!"))
+                              (seq (lit "\\") (any))))])
+
+(define-recognizer overlap
+                   root
+                   [(root (choice (lit "ab") (lit "ac")))])
+
+(define-recognizer nullable
+                   root
+                   [(root (choice (lit "") (lit "a")))])
+
+(define-recognizer limited
+                   root
+                   [(root (choice (ref child) (lit "b")))
+                    (child (lit "a"))])
+
+(define-recognizer late-rule
+                   root
+                   [(root (choice (seq (lit "a") (ref child)) (lit "b")))
+                    (child (lit "!"))])
+
+(define-recognizer every-byte
+                   root
+                   [(root (choice (seq (range 0 127) (lit "!"))
+                                  (seq (range 128 255) (lit "?"))))])
+
+(define-parser every-byte-tree
+               root
+               [(root (choice (seq (range 0 127) (lit "!"))
+                              (seq (range 128 255) (lit "?"))))])
+
+(defn compare [(source (slice u8)) (start i64)] (-> i64)
+  (let [a (directed source start 32)
+        b (ordinary source start 32)]
+    (assert (= (.ok a) (.ok b)))
+    (assert (= (.consumed a) (.consumed b)))
+    (assert (= (.offset a) (.offset b)))
+    (assert (= (.error a) (.error b))))
+  0)
+
+(deftest directed-choice-preserves-success-and-exact-failure-results
+  (compare "abc!" 0)
+  (compare "123!tail" 0)
+  (compare "\\a" 0)
+  (compare "ab?" 0)
+  (compare "a" 0)
+  (compare "12?" 0)
+  (compare "\\" 0)
+  (compare "?" 0)
+  (compare "" 0)
+  (compare "..abc" 2)
+  (compare ".." 2)
+  (compare "abc" -1)
+  (compare "abc" 4))
+
+(deftest directed-choice-preserves-cst-capacity-and-depth-errors
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        result (directed-tree "123!" nodes 1 1)
+        capacity (directed-tree "abc" nodes 0 1)
+        depth (directed-tree "abc" nodes 1 0)]
+    (assert (.ok result))
+    (assert (= (.count result) 1))
+    (assert (= (.next (p/index nodes 0)) 1))
+    (assert (= (.end (p/index nodes 0)) 4))
+    (assert (= (.error capacity) runtime/CAPACITY))
+    (assert (= (.error depth) runtime/DEPTH))))
+
+(deftest overlapping-or-nullable-choices-retain-peg-order
+  (assert (.ok (overlap "ac" 0 32)))
+  (assert (= (.consumed (overlap "ac" 0 32)) 2))
+  (assert (.ok (nullable "a" 0 32)))
+  (assert (= (.consumed (nullable "a" 0 32)) 0)))
+
+(deftest choice-cannot-skip-resource-errors-in-rule-alternatives
+  (assert (= (.error (limited "b" 0 1)) runtime/DEPTH))
+  (assert (.ok (limited "b" 0 2)))
+  (assert (= (.error (late-rule "a!" 0 1)) runtime/DEPTH))
+  (assert (.ok (late-rule "b" 0 1))))
+
+(deftest directed-choice-handles-all-256-starting-bytes-in-both-policies
+  (let [bytes (p/cast (ptr u8) (p/alloc-stack (array u8 2)))
+        nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 1)))
+        source (slice::new [u8] bytes 2)
+        (mut byte) 0]
+    (loop (if (>= (load byte) 256)
+              (break)
+              (do
+                (store! bytes (cast u8 (load byte)))
+                (store! (p/index bytes 1)
+                        (if (< (load byte) 128) (cast u8 33) (cast u8 63)))
+                (let [prefix (every-byte source 0 1)
+                      tree (every-byte-tree source nodes 1 1)]
+                  (assert (.ok prefix))
+                  (assert (= (.consumed prefix) 2))
+                  (assert (.ok tree))
+                  (assert (= (.count tree) 1))
+                  (assert (= (.end (p/index nodes 0)) 2)))
+                (store! (p/index bytes 1) (cast u8 0))
+                (let [prefix (every-byte source 0 1)
+                      tree (every-byte-tree source nodes 1 1)]
+                  (assert (= (.error prefix) runtime/SYNTAX))
+                  (assert (= (.offset prefix) 1))
+                  (assert (= (.error tree) runtime/SYNTAX))
+                  (assert (= (.offset tree) 1)))
+                (set! byte (+ (load byte) 1)))))))
+
+(define-recognizer fenced
+                   root
+                   [(root (choice (seq (ahead (lit "a")) (ref child))
+                                  (seq (lit "b") (ref child))))
+                    (child (lit "a"))])
+
+(define-parser fenced-tree
+               root
+               [(root (choice (seq (ahead (lit "a")) (ref child))
+                              (seq (lit "b") (ref child))))
+                (child (lit "a"))])
+
+(deftest first-byte-exclusion-only-skips-calls-behind-failing-prefixes
+  (assert (= (.error (fenced "?" 0 1)) runtime/SYNTAX))
+  (assert (= (.offset (fenced "?" 0 1)) 0))
+  (assert (= (.error (fenced "" 0 1)) runtime/SYNTAX))
+  (assert (= (.error (fenced "a" 0 1)) runtime/DEPTH))
+  (assert (= (.offset (fenced "a" 0 1)) 0))
+  (assert (= (.error (fenced "ba" 0 1)) runtime/DEPTH))
+  (assert (= (.offset (fenced "ba" 0 1)) 1))
+  (assert (.ok (fenced "a" 0 2)))
+  (assert (.ok (fenced "ba" 0 2)))
+  (let [nodes (p/cast (ptr runtime/Node) (p/alloc-stack (array runtime/Node 2)))
+        skipped (fenced-tree "?" nodes 1 1)
+        exhausted (fenced-tree "a" nodes 1 2)
+        matched (fenced-tree "ba" nodes 2 2)]
+    (assert (= (.error skipped) runtime/SYNTAX))
+    (assert (= (.error exhausted) runtime/CAPACITY))
+    (assert (.ok matched))
+    (assert (= (.count matched) 2))
+    (assert (= (.start (p/index nodes 1)) 1))
+    (assert (= (.end (p/index nodes 1)) 2))))

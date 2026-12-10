@@ -150,36 +150,37 @@
    (pending-line-break bool) (base-offset u32) (events (ptr u32))]
   (-> ParseTapeWrite)
   (let [word (.word-start-bits chunk)
-        punctuation (.punctuation-bits chunk)
-        (mut bits) (p/ior literal-bits (p/ior word punctuation))
-        (mut newlines) newline-bits
-        (mut pending) pending-line-break
+        active (p/ior literal-bits (p/ior word (.punctuation-bits chunk)))
+        (mut bits) active (mut lines) newline-bits
+        (mut line-events) (if pending-line-break (p/iand active (p/isub (cast u64 0) active)) (cast u64 0))
         (mut count) 0]
+    ;; Transfer each newline to its following event once per chunk. The event
+    ;; loop then has no carried newline mask or pending-state dependency.
+    (loop
+      (if (= (load lines) (cast u64 0)) (break)
+        (let [line (p/iand (load lines) (p/isub (cast u64 0) (load lines)))
+              following (p/iand active (p/inot (p/ior line (p/isub line (cast u64 1)))))]
+          (store! line-events (p/ior (load line-events) (p/iand following (p/isub (cast u64 0) following))))
+          (store! lines (p/iand (load lines) (p/isub (load lines) (cast u64 1)))))))
     (loop
       (if (= (load bits) (cast u64 0)) (break)
-        (let [index (cast i64 (p/ctz (load bits)))
-              bit (p/ishl (cast u64 1) (cast u64 index))
-              before (p/isub bit (cast u64 1))
-              line-break (or (load pending)
-                             (!= (p/iand (load newlines) before) (cast u64 0)))
-              position (+ base-offset (cast u32 index))
+        (let [index (cast u32 (p/ctz (load bits)))
+              bit (p/iand (load bits) (p/isub (cast u64 0) (load bits)))
               kind (cond (!= (p/iand word bit) (cast u64 0)) PARSE-EVENT-WORD
-                         (!= (p/iand literal-bits bit) (cast u64 0))
-                           PARSE-EVENT-LITERAL
-                         :else PARSE-EVENT-OTHER)]
+                         (!= (p/iand literal-bits bit) (cast u64 0)) PARSE-EVENT-LITERAL
+                         :else PARSE-EVENT-OTHER)
+              line (!= (p/iand (load line-events) bit) (cast u64 0))]
           (store! (p/index events (load count))
-                  (cast u32 (p/ior
-                    (p/ishl (cast u64 position) (cast u64 3))
-                    (cast u64 (p/ior kind
-                      (if line-break PARSE-EVENT-LINE-BREAK (cast u32 0)))))))
-          (store! pending false)
-          (store! newlines (p/iand (load newlines) (p/inot before)))
+            (p/ior (p/ishl (+ base-offset index) (cast u32 3))
+              (p/ior kind (if line PARSE-EVENT-LINE-BREAK (cast u32 0)))))
           (set! count (+ (load count) 1))
-          (store! bits (p/iand (load bits)
-                               (p/isub (load bits) (cast u64 1)))))))
+          (store! bits (p/iand (load bits) (p/isub (load bits) (cast u64 1)))))))
     (ParseTapeWrite :count (load count)
-                    :pending-line-break
-                      (or (load pending) (!= (load newlines) (cast u64 0))))))
+      :pending-line-break
+        (or (and pending-line-break (= active (cast u64 0)))
+            (and (!= newline-bits (cast u64 0))
+                 (or (= active (cast u64 0)) (< (p/clz newline-bits) (p/clz active))))))))
+
 
 (defn write-parse-tape-packed32-full :inline (Always)
   [(chunk structural/StructuralChunk) (literal-bits u64) (newline-bits u64)
@@ -192,7 +193,7 @@
 ;; positions and tags are compacted with SIMD rather than one ctz/store
 ;; iteration per event. The scalar writer preserves the exact
 ;; capacity/resumption contract for short output buffers.
-(defn write-structural-tape-simd :inline (Always) [N]
+(defn write-structural-tape-simd :inline (Always) [(const N i64)]
   [(chunk structural/StructuralChunk)
    (base-offset u32)
    (positions (ptr u32))
@@ -238,3 +239,107 @@
    (positions (ptr u32)) (kinds (ptr u8)) (capacity i64)] (-> TapeWrite)
   (write-structural-tape-simd [(const 64)]
     chunk base-offset positions kinds capacity))
+
+;; Stable compaction of four u32 events with a 16-byte table lookup.
+(defn shuffle-four [] (-> (ptr u8))
+  (p/cast (ptr u8) (p/alloc-static (array u8 256) [
+    255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255
+    0 1 2 3 255 255 255 255 255 255 255 255 255 255 255 255
+    4 5 6 7 255 255 255 255 255 255 255 255 255 255 255 255
+    0 1 2 3 4 5 6 7 255 255 255 255 255 255 255 255
+    8 9 10 11 255 255 255 255 255 255 255 255 255 255 255 255
+    0 1 2 3 8 9 10 11 255 255 255 255 255 255 255 255
+    4 5 6 7 8 9 10 11 255 255 255 255 255 255 255 255
+    0 1 2 3 4 5 6 7 8 9 10 11 255 255 255 255
+    12 13 14 15 255 255 255 255 255 255 255 255 255 255 255 255
+    0 1 2 3 12 13 14 15 255 255 255 255 255 255 255 255
+    4 5 6 7 12 13 14 15 255 255 255 255 255 255 255 255
+    0 1 2 3 4 5 6 7 12 13 14 15 255 255 255 255
+    8 9 10 11 12 13 14 15 255 255 255 255 255 255 255 255
+    0 1 2 3 8 9 10 11 12 13 14 15 255 255 255 255
+    4 5 6 7 8 9 10 11 12 13 14 15 255 255 255 255
+    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+  ])))
+(defn tag-four [] (-> (ptr u32))
+  (p/cast (ptr u32) (p/alloc-static (array u32 64) [
+    0 0 0 0 1 0 0 0 0 1 0 0 1 1 0 0
+    0 0 1 0 1 0 1 0 0 1 1 0 1 1 1 0
+    0 0 0 1 1 0 0 1 0 1 0 1 1 1 0 1
+    0 0 1 1 1 0 1 1 0 1 1 1 1 1 1 1
+  ])))
+(defn count-four [] (-> (ptr u8))
+  (p/cast (ptr u8) (p/alloc-static (array u8 16) [
+    0 1 1 2 1 2 2 3 1 2 2 3 2 3 3 4
+  ])))
+
+(defn following-line-events :inline (Always) [(active u64) (newlines u64) (pending bool)] (-> u64)
+  (let [(mut lines) newlines
+        (mut result) (if pending (p/iand active (p/isub (cast u64 0) active)) (cast u64 0))]
+    (loop (if (= (load lines) (cast u64 0)) (break)
+      (let [line (p/iand (load lines) (p/isub (cast u64 0) (load lines)))
+            following (p/iand active (p/inot (p/ior line (p/isub line (cast u64 1)))))]
+        (store! result (p/ior (load result) (p/iand following (p/isub (cast u64 0) following))))
+        (store! lines (p/iand (load lines) (p/isub (load lines) (cast u64 1)))))))
+    (load result)))
+
+;; Requires 2*N writable event slots. Each four-lane store is within that
+;; capacity even when fewer lanes are logically emitted: after k input bytes,
+;; at most k events have been written. The partial input tail uses the exact
+;; scalar writer. Unused slots have no specified contents in either API.
+(defn write-parse-tape-packed32-simd-pair :inline (Always) [(const N i64)]
+  [(chunk structural/StructuralChunk) (literal-bits u64) (newline-bits u64)
+   (pending-line-break bool) (base-offset u32) (events (ptr u32))] (-> ParseTapeWrite)
+  (if (= N 16) (write-parse-tape-simd32 chunk literal-bits newline-bits pending-line-break base-offset events)
+    (if (= N 32) (write-parse-tape-simd64 chunk literal-bits newline-bits pending-line-break base-offset events)
+      (write-parse-tape-packed32-with-trivia chunk literal-bits newline-bits pending-line-break base-offset events))))
+
+
+(defn write-four-events! :inline (Always)
+  [(word u64) (literal u64) (lines u64) (active u64) (offset i64)
+   (base-offset u32) (events (ptr u32)) (written i64)] (-> i64)
+  (let [shift (cast u64 offset) mask (p/iand (p/ishr active shift) (cast u64 15))]
+    (if (= mask (cast u64 0)) written
+      (let [words (cast i64 (p/iand (p/ishr word shift) (cast u64 15)))
+            literals (cast i64 (p/iand (p/ishr literal shift) (cast u64 15)))
+            breaks (cast i64 (p/iand (p/ishr lines shift) (cast u64 15)))
+            tags (tag-four)
+            word-tags (v/vloadu [u32 4] (p/index tags (* words 4)))
+            literal-tags (v/vshl (v/vloadu [u32 4] (p/index tags (* literals 4))) (v/vsplat [u32 4] (cast u32 1)))
+            line-tags (v/vshl (v/vloadu [u32 4] (p/index tags (* breaks 4))) (v/vsplat [u32 4] (cast u32 2)))
+            base (p/ishl (+ base-offset (cast u32 offset)) (cast u32 3))
+            positions (v/vshl (v/viota [u32 4]) (v/vsplat [u32 4] (cast u32 3)))
+            values (v/vor (v/vadd positions (v/vsplat [u32 4] base)) (v/vor word-tags (v/vor literal-tags line-tags)))
+            shuffle (v/vloadu [u8 16] (p/index (shuffle-four) (* (cast i64 mask) 16)))
+            packed (v/vbitcast [u32 4 u8 16] (v/vtable (v/vbitcast [u8 16 u32 4] values) shuffle))]
+        (v/vstoreu [u32 4] (p/index events written) packed)
+        (+ written (cast i64 (load (p/index (count-four) (cast i64 mask)))))))))
+
+(defn define-unrolled-parser-tape-writer [(name Code) (width-code Code)] (-> Code)
+  (let [width (p/code-int width-code)
+        chunk (p/fresh-identifier "chunk") literal-bits (p/fresh-identifier "literal-bits")
+        newline-bits (p/fresh-identifier "newline-bits") pending (p/fresh-identifier "pending")
+        base (p/fresh-identifier "base") events (p/fresh-identifier "events")
+        word (p/fresh-identifier "word") literal (p/fresh-identifier "literal")
+        active (p/fresh-identifier "active") lines (p/fresh-identifier "lines")
+        written (p/fresh-identifier "written") steps (p/code-list-new) (mut offset) 0]
+    (loop (if (>= (load offset) width) (break)
+      (do (p/code-list-push! steps
+            `(store! ~written (write-four-events! ~word ~literal ~lines ~active ~(load offset) ~base ~events (load ~written))))
+          (set! offset (+ (load offset) 4)))))
+    `(defn ~name :inline (Always)
+       [(~chunk structural/StructuralChunk) (~literal-bits u64) (~newline-bits u64)
+        (~pending bool) (~base u32) (~events (ptr u32))] (-> ParseTapeWrite)
+       (let [~word (.word-start-bits ~chunk) ~literal (p/iand ~literal-bits (p/inot ~word))
+             ~active (p/ior ~literal-bits (p/ior ~word (.punctuation-bits ~chunk)))
+             ~lines (following-line-events ~active ~newline-bits ~pending) (mut ~written) 0]
+         ~@(p/code-list-done steps)
+         (ParseTapeWrite :count (load ~written)
+           :pending-line-break
+             (or (and ~pending (= ~active (cast u64 0)))
+                 (and (!= ~newline-bits (cast u64 0))
+                      (or (= ~active (cast u64 0)) (< (p/clz ~newline-bits) (p/clz ~active))))))))))
+
+(define-unrolled-parser-tape-writer write-parse-tape-simd32 32)
+(define-unrolled-parser-tape-writer write-parse-tape-simd64 64)
+
+;; Source token extents are grammar results, not event-length annotations.

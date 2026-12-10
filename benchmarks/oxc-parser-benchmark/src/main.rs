@@ -17,26 +17,40 @@ fn report(name: &str, bytes: usize, rounds: usize, elapsed: std::time::Duration)
 
 fn main() {
     let repetitions = 1_000;
-    let rounds = 100;
-    let source = PATTERN.repeat(repetitions);
-    let source_type = SourceType::mjs();
+    let rounds = 1_000;
+let args: Vec<String> = std::env::args().skip(1).collect();
+    let option = |name: &str| args.iter().position(|arg| arg == name)
+        .map(|i| args.get(i + 1).expect("missing option value").as_str());
+    let source = option("--file").map(|path| std::fs::read_to_string(path).unwrap())
+        .unwrap_or_else(|| PATTERN.repeat(repetitions));
+    let source_type = match option("--source-type").unwrap_or("js") {
+        "js" => SourceType::mjs(), "ts" => SourceType::ts(),
+        "tsx" => SourceType::tsx(), other => panic!("unknown source type {other}"),
+    };
 
     let mut allocator = Allocator::default();
+    for _ in 0..20 {
+        allocator.reset();
+        let parsed = Parser::new(&allocator, &source, source_type).parse();
+        assert!(parsed.errors.is_empty());
+        black_box(&parsed.program);
+    }
     let start = Instant::now();
     for _ in 0..rounds {
         allocator.reset();
         let parsed = Parser::new(&allocator, &source, source_type).parse();
         assert!(parsed.errors.is_empty());
-        black_box(parsed.program.body.len());
+        black_box(&parsed.program);
     }
     report("oxc reset+parse", source.len(), rounds, start.elapsed());
+    if std::env::args().any(|arg| arg == "--ast-only") { return; }
 
     let start = Instant::now();
     for _ in 0..rounds {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &source, source_type).parse();
         assert!(parsed.errors.is_empty());
-        black_box(parsed.program.body.len());
+        black_box(&parsed.program);
     }
     report("oxc cold parse", source.len(), rounds, start.elapsed());
 

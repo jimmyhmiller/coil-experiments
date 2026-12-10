@@ -1,0 +1,129 @@
+(module parser-generator-terminated-statement-rules-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.generator" :as generator)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+(import "experiments.react-hir-frontend.type-span-rules" :as source-rules)
+(import "experiments.react-hir-frontend.statement-terminator-rules" :as end-rules)
+(import "experiments.react-hir-frontend.terminated-statement-rules" :as rules)
+
+(defstruct Value [(start i64) (end i64)])
+(defstruct Output [(calls i64) (empty bool) (start i64) (end i64)])
+(defn expression-start [(value Value)] (-> i64) (.start value))
+(defn expression-end [(value Value)] (-> i64) (.end value))
+(defn finish-empty-statement [(out (ptr Output)) (kind i64) (start i64) (end i64) (terminate bool)] (-> i64)
+  (set! (.calls out) (+ (.calls out) 1))
+  (set! (.empty out) true) (set! (.start out) start) (set! (.end out) end) 0)
+(defn finish-value-statement [(out (ptr Output)) (kind i64) (start i64) (end i64) (value Value) (terminate bool)] (-> i64)
+  (set! (.calls out) (+ (.calls out) 1))
+  (set! (.empty out) false) (set! (.start out) start) (set! (.end out) end) 0)
+
+;; A marker child cannot supply prefix, optionality or line-break policy.
+(defn operand [(state (ptr cursor/Cursor)) (minimum i64)] (-> Value)
+  (let [start (cursor/position state)]
+    (cursor/expect! state (cast u8 120))
+    (Value :start start :end (cursor/position state))))
+
+;; Construction-only test lowering; every recognition step remains untouched.
+(defn lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+    (let [items (p/code-list-new) (mut index) 0]
+      (if (and (p/code-list? code) (> (len code) 0)
+               (sequence/symbol? (get code 0) "output"))
+        (let [name (get code 1)
+              function (cond (sequence/symbol? name "finish-empty-statement") `finish-empty-statement
+                             (sequence/symbol? name "finish-value-statement") `finish-value-statement
+                             (sequence/symbol? name "expression-start") `expression-start
+                             (sequence/symbol? name "expression-end") `expression-end
+                             :else name)]
+          (p/code-list-push! items function) (store! index 2)) 0)
+      (loop (if (>= (load index) (len code)) (break)
+        (do (p/code-list-push! items (lower (get code (load index))))
+            (set! index (+ (load index) 1)))))
+      (let [result (p/code-list-done items)]
+        (if (p/code-vector? code) `[~@result] result))) code))
+
+(defn define-rule [(name Code) (prefix Code) (explicit Code) (close Code)
+                   (optional Code) (stop-on-line Code) (forbid-line Code)] (-> Code)
+  (let [state (p/fresh-identifier "state") out (p/fresh-identifier "out") logical (p/fresh-identifier "logical")
+        previous (p/fresh-identifier "previous") eof (p/fresh-identifier "eof")
+        trivia (p/fresh-identifier "trivia") no-line (p/fresh-identifier "no-line")
+        terminator (p/fresh-identifier "terminator")]
+    (lower
+      `(do
+         ~(generator/define-recognizer eof `root (source-rules/eof-rules))
+         ~(generator/define-recognizer trivia `root (source-rules/gap-rules false))
+         ~(generator/define-recognizer no-line `root (source-rules/gap-rules true))
+         (defn ~terminator [(~state (ptr cursor/Cursor)) (~previous i64)] (-> i64)
+           ~(sequence/compile-bound (end-rules/terminator explicit close)
+              `[(previous-end ~previous) (depth 128)]
+              `[(eof ~eof 3) (trivia ~trivia 3) (no-line ~no-line 3)]
+              state `cursor/position `cursor/expect!
+              (sequence/CursorOperations :position `cursor/position :expect `cursor/expect!
+                :peek `cursor/at? :source `cursor/source :report `cursor/report!
+                :eof `cursor/eof? :commit `cursor/commit-span!)
+              `(= (.error ~state) cursor/OK) `(do (cursor/fail! ~state) ~previous)))
+         (defn ~name [(~state (ptr cursor/Cursor)) (~out (ptr Output)) (~logical i64)] (-> i64)
+           ~(sequence/compile-bound
+              (rules/statement
+                `[(expect ~prefix) (bind prefix-end (capture (position)))
+                  (consume-span logical)] explicit close)
+              `[(out ~out) (logical ~logical) (depth 128) (kind 17)
+                (optional ~optional) (stop-on-line ~stop-on-line) (forbid-line ~forbid-line)
+                (prefixed true) (terminate true)]
+              `[(expression operand 1) (terminator ~terminator 1)
+                (eof ~eof 3) (trivia ~trivia 3) (no-line ~no-line 3)]
+              state `cursor/position `cursor/expect!
+              (sequence/CursorOperations :position `cursor/position :expect `cursor/expect!
+                :peek `cursor/at? :source `cursor/source :report `cursor/report!
+                :eof `cursor/eof? :commit `cursor/commit-span!)
+              `(= (.error ~state) cursor/OK) `(do (cursor/fail! ~state) 0)))))))
+(define-rule optional-line 58 59 125 true true false)
+(define-rule required-line 58 59 125 false false false)
+(define-rule forbidden-line 58 59 125 false false true)
+(define-rule optional-no-stop 58 59 125 true false false)
+(define-rule changed 33 44 93 true true false)
+
+;; logical is a fixture cursor position, not a recognizer: skipped bytes remain
+;; in source and must pass the generated complete-trivia-gap check.
+(defn check [(source (slice u8)) (logical i64) (variant i64) (accepted bool)
+             (empty bool) (end i64) (next i64)] (-> i64)
+  (let [state (p/alloc-stack cursor/Cursor) out (p/alloc-stack Output)]
+    (store! state (cursor/Cursor :source source :position 0 :error cursor/OK :offset 0))
+    (store! out (zeroed Output))
+    (cond (= variant 0) (optional-line state out logical)
+          (= variant 1) (required-line state out logical)
+          (= variant 2) (forbidden-line state out logical)
+          (= variant 3) (optional-no-stop state out logical)
+          :else (changed state out logical))
+    (assert (= (= (.error state) cursor/OK) accepted))
+    (if accepted
+      (do (assert (= (.calls out) 1)) (assert (= (.empty out) empty))
+          (assert (= (.start out) 0)) (assert (= (.end out) end))
+          (assert (= (.position state) next)))
+      (assert (= (.calls out) 0)))) 0)
+
+(deftest optional-operands-stop-at-declared-boundaries
+  (check ":x;" 1 0 true false 3 3)
+  (check ":;" 1 0 true true 2 2)
+  (check ":" 1 0 true true 1 1)
+  (check ":}" 1 0 true true 1 1)
+  (check "!x," 1 4 true false 3 3)
+  (check "!]" 1 4 true true 1 1)
+  (check ":x," 1 4 false false 0 0))
+(deftest line-policy-is-a-grammar-attribute
+  (check ":\nx;" 2 0 true true 1 2)
+  (check ":\r\nx;" 3 0 true true 1 3)
+  (check ": x;" 4 0 true true 1 4)
+  (check ": x;" 4 0 true true 1 4)
+  (check ":/*\n*/x;" 6 0 true true 1 6)
+  (check ":\nx;" 2 1 true false 4 4)
+  (check ":\nx;" 2 2 false false 0 0)
+  (check ":\nx;" 2 3 true false 4 4))
+(deftest gap-validation-and-required-operands-cannot-be-bypassed
+  (check ": x;" 2 0 true false 4 4)
+  (check ":q\nx;" 3 0 false false 0 0)
+  (check ":/*\nx" 4 0 false false 0 0)
+  (check ":" 1 1 false false 0 0)
+  (check ":;" 1 1 false false 0 0)
+  (check ":}" 1 1 false false 0 0))

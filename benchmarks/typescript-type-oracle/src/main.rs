@@ -27,6 +27,7 @@ const CASES: &[Case] = &[
     Case { name: "keywords", source: "type A=any;type B=bigint;type C=boolean;type D=intrinsic;type E=never;type F=null;type G=number;type H=object;type I=string;type J=symbol;type K=this;type L=undefined;type M=unknown;type N=void;" },
     Case { name: "reference-qualified-generics", source: "type T = A.B<C, D>;" },
     Case { name: "literals", source: "type T = 'x' | 1 | -2 | 3n | true | false;" },
+    Case { name: "postfix-span-trivia", source: "type X = Foo[] | Foo[Bar] | Foo<Baz>;" },
     Case { name: "array-parenthesized", source: "type T = (A | B)[];" },
     Case { name: "conditional-infer", source: "type T<X> = X extends Array<infer U extends string> ? U : never;" },
     Case { name: "intersection-leading", source: "type T = & A & B;" },

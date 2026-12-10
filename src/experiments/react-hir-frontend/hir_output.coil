@@ -1,0 +1,2212 @@
+(module experiments.react-hir-frontend.hir-output)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.class-member-output" :as class-member-output)
+(import "experiments.react-hir-frontend.arrow-head-output" :as arrow-head-output)
+(import "experiments.react-hir-frontend.module-attribute-output" :as module-attribute-output)
+(import "experiments.react-hir-frontend.ts-module-output" :as ts-module-output)
+(import "experiments.react-hir-frontend.pratt-output" :as pratt-output)
+(import "experiments.react-hir-frontend.iterator-output" :as iterator-output)
+(import "experiments.react-hir-frontend.type-output" :as type-output)
+(import "experiments.react-hir-frontend.statement-output" :as statement-output)
+(import "experiments.react-hir-frontend.declaration-output" :as declaration-output)
+(import "experiments.react-hir-frontend.postfix-output" :as postfix-output)
+(import "experiments.react-hir-frontend.keyword-output" :as keyword-output)
+(import "experiments.react-hir-frontend.name-output" :as name-output)
+(import "experiments.react-hir-frontend.name-values" :as name-values)
+(import "experiments.parser-generator.name-scope" :as names)
+(import "experiments.react-hir-frontend.output" :as output)
+(import "experiments.react-hir-frontend.ir" :as ir)
+(import "experiments.react-hir-frontend.ir-builder" :as builder)
+(import "experiments.react-hir-frontend.conditional-output" :as conditional)
+
+;; This context is local to generated inline actions and never escapes. Its
+;; fields become the same scalar SSA locals as the original switch lowering.
+(defstruct FunctionContext [(parent-block u32) (parent-scope u32) (parent-function u32) (parent-break u32)
+  (parent-continue u32) (parent-terminated bool) (value u32) (operation u32) (entry u32) (scope u32) (start u32) (parent-parameters i64)])
+
+(defstruct ClassContext [(parent-block u32) (parent-scope u32) (parent-terminated bool)
+  (mark i64) (value u32) (operation u32) (entry u32) (scope u32)])
+
+(defstruct ModuleContext [(parent-block u32) (parent-scope u32) (parent-terminated bool) (mark i64)])
+
+(defstruct StaticBlockContext [(parent-block u32) (parent-scope u32) (parent-terminated bool) (operation u32)])
+
+(defstruct IfContext [(origin u32) (terminated bool) (region u32) (alternate u32)])
+(defstruct IfConsequent [(exit u32) (falls bool)])
+
+(defstruct TryContext [(operation u32) (block u32) (scope u32) (terminated bool)])
+(defstruct TryRegionContext [(parent-scope u32) (scope u32) (block u32) (terminated bool)])
+
+(defstruct LogicalContext [(origin u32) (terminated bool) (join u32) (parameter u32)])
+
+(defstruct IteratorContext [(parent-scope u32) (scope u32) (origin u32) (terminated bool)
+  (parent-break u32) (parent-continue u32) (header u32) (body u32) (exit u32)])
+
+(defstruct ForScope [(parent u32) (scope u32) (block u32) (terminated bool)])
+(defstruct ForContext [(origin u32) (terminated bool) (parent-break u32) (parent-continue u32)
+  (header u32) (update u32) (body u32) (exit u32)])
+
+(defstruct WhileContext [(origin u32) (terminated bool) (parent-break u32)
+  (parent-continue u32) (header u32) (body u32) (exit u32)])
+
+(defstruct BlockContext [(parent u32) (scope u32)])
+
+(defstruct LabelContext [(slot i64) (operation u32) (active bool)])
+
+(defstruct SwitchContext
+  [(region u32)
+   (dispatch u32)
+   (default u32)
+   (exit u32)
+   (previous u32)
+   (falls bool)
+   (scope u32)
+   (parent-scope u32)
+   (parent-break u32)
+   (discriminant u32)])
+
+;; An output compiler specializes a fixed operand/attribute schema. The vectors
+;; are Code, consumed here; no generic node record or operand vector is created
+;; by the parser at runtime.
+(defn* hir-role [(roles Code) (name (slice u8))] (-> Code)
+  (let* [(mut index) 0
+        (mut found) `false
+        (mut present) false]
+    (loop (if (>= (load index) (len roles))
+              (break)
+              (let* [binding (get roles (load index))]
+                (if (= (p/code-sym (get binding 0)) name)
+                    (do
+                      (store! found (get binding 1))
+                      (store! present true)
+                      (break))
+                    0)
+                (set! index (+ (load index) 1)))))
+    (if (load present)
+        (load found)
+        (do
+          (p/report roles (p/code-str "HIR output is missing role: " name))
+          `false))))
+
+(defn* emit-node-operand [(roles Code)
+                         (state Code)
+                         (operation Code)
+                         (descriptor Code)] (-> Code)
+  (let* [check (hir-role roles "check-build")
+        operand (p/fresh-identifier "operand")
+        optional
+          (and (p/code-list? descriptor)
+               (> (len descriptor) 0)
+               (p/code-sym? (get descriptor 0))
+               (= (p/code-sym (get descriptor 0)) "optional-operand"))]
+    (if optional
+        (if (!= (len descriptor) 3)
+            (do
+              (p/report descriptor
+                        "optional-operand expects a condition and a handle")
+              `false)
+            `(if ~(get descriptor 1)
+                 (do
+                   (let* [~operand
+                           (experiments.react-hir-frontend.ir-builder.add-operand! (.builder ~state)
+                                                 ~operation
+                                                 ~(get descriptor 2))]
+                     (~check ~state ~operand))
+                   0)
+                 0))
+        `(let* [~operand
+                 (experiments.react-hir-frontend.ir-builder.add-operand! (.builder ~state) ~operation ~descriptor)]
+           (~check ~state ~operand)))))
+
+(defn* emit-value-node [(roles Code) (arguments Code)] (-> Code)
+  (let* [state (hir-role arguments "state")
+        kind (hir-role arguments "kind")
+        name-start (hir-role arguments "name-start")
+        name-end (hir-role arguments "name-end")
+        start (hir-role arguments "start")
+        end (hir-role arguments "end")
+        immediates (hir-role arguments "immediates")
+        operands (hir-role arguments "operands")]
+    (if (not (and (p/code-vector? operands)
+                  (p/code-vector? immediates)
+                  (<= (len immediates) 1)))
+        (do
+          (p/report operands
+                    "value-node requires an operand vector and zero or one immediate")
+          `false)
+        (let* [check (hir-role roles "check-build")
+              result-type (hir-role roles "expression-result-type")
+              arena (p/fresh-identifier "arena")
+              value (p/fresh-identifier "value")
+              start-id (p/fresh-identifier "start")
+              end-id (p/fresh-identifier "end")
+              result (p/fresh-identifier "operation-result")
+              op (p/fresh-identifier "operation")
+              effects (p/code-list-new)
+              (mut index) 0]
+          (loop (if (>= (load index) (len operands))
+                    (break)
+                    (do
+                      (p/code-list-push! effects
+                                         (emit-node-operand roles
+                                                            state
+                                                            op
+                                                            (get operands
+                                                                 (load index))))
+                      (set! index (+ (load index) 1)))))
+          (if (= (len immediates) 1)
+              (let* [attribute (p/fresh-identifier "immediate")]
+                (p/code-list-push! effects
+                                   `(let* [~attribute
+                                            (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder ~state)
+                                                                       ~op
+                                                                       ~(get immediates
+                                                                             0))]
+                                      (~check ~state ~attribute))))
+              0)
+          (let* [statements (p/code-list-done effects)]
+            `(let* [~start-id ~start
+                   ~end-id ~end
+                   ~arena (.arena (.builder ~state))
+                   ~value (.value-count ~arena)
+                   ~result
+                     (experiments.react-hir-frontend.ir-builder.add-op! (.builder ~state)
+                                      (.block ~state)
+                                      ~kind
+                                      ~name-start
+                                      ~name-end
+                                      ~start-id
+                                      ~end-id
+                                      (cast u32 1))]
+               (let* [~op (~check ~state ~result)]
+                 ~@statements
+                 (~result-type
+                   :value ~value
+                   :start ~start-id
+                   :end ~end-id))))))))
+
+(defn* emit-statement-node [(roles Code) (arguments Code)] (-> Code)
+  (let* [state (hir-role arguments "state")
+        kind (hir-role arguments "kind")
+        name-start (hir-role arguments "name-start")
+        name-end (hir-role arguments "name-end")
+        start (hir-role arguments "start")
+        end (hir-role arguments "end")
+        immediates (hir-role arguments "immediates")
+        operands (hir-role arguments "operands")]
+    (if (not (and (p/code-vector? operands)
+                  (p/code-vector? immediates)
+                  (<= (len immediates) 1)))
+        (do
+          (p/report operands
+                    "statement-node requires an operand vector and zero or one immediate")
+          `false)
+        (let* [check (hir-role roles "check-build")
+              result (p/fresh-identifier "statement-result")
+              operation (p/fresh-identifier "statement-operation")
+              effects (p/code-list-new)
+              (mut index) 0]
+          (loop (if (>= (load index) (len operands))
+                    (break)
+                    (do
+                      (p/code-list-push! effects
+                                         (emit-node-operand roles
+                                                            state
+                                                            operation
+                                                            (get operands
+                                                                 (load index))))
+                      (set! index (+ (load index) 1)))))
+          (if (= (len immediates) 1)
+              (p/code-list-push! effects
+                                 `(~check ~state
+                                     (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder ~state)
+                                                                ~operation
+                                                                ~(get immediates
+                                                                      0))))
+              0)
+          `(let* [~result
+                   (experiments.react-hir-frontend.ir-builder.add-op! (.builder ~state)
+                                    (.block ~state)
+                                    ~kind
+                                    ~name-start
+                                    ~name-end
+                                    ~start
+                                    ~end
+                                    (cast u32 0))
+                 ~operation (~check ~state ~result)]
+             ~@(p/code-list-done effects)
+             ~operation)))))
+
+;; HIR owns binding resolution and capture construction. The parser's lexical
+;; recognition does not need to know whether the selected output has either.
+(defn* actions [] (-> Code)
+  `[~@(arrow-head-output/actions) ~@(module-attribute-output/actions) ~@(ts-module-output/actions)
+    ~@(class-member-output/actions) ~@(type-output/actions) ~@(name-output/actions) ~@(keyword-output/actions) ~@(postfix-output/actions) ~@(statement-output/actions) ~@(declaration-output/actions) ~@(iterator-output/actions) ~@(pratt-output/actions)
+    (action expression-copy [expression] (load expression))
+    (action expression-result
+            [value start end]
+            (load ((output-role expression-result-type)
+                    :value value
+                    :start start
+                    :end end)))
+    (action expression-value [expression] (.value expression))
+    (action expression-start [expression] (.start expression))
+    (action expression-end [expression] (.end expression))
+    (action enum-template-key [state member key] 0)
+    (action empty-source-statement [state start] 0)
+    
+    
+    (action opaque-type-span
+            [state opcode name-start name-end start end]
+            [operation]
+            (let* [operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     name-start
+                                     name-end
+                                     start
+                                     end
+                                     (cast u32 0))]
+              ((output-role check-build) state operation)))
+    (action opaque-type-assertion
+            [state opcode input type-start end]
+            [arena value operation op operand]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     type-start
+                                     end
+                                     (.start input)
+                                     end
+                                     (cast u32 1))
+                  op ((output-role check-build) state operation)
+                  operand
+                    (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) op (.value input))]
+              ((output-role check-build) state operand)
+              ((output-role expression-result-type)
+                :value value
+                :start (.start input)
+                :end end)))
+    (action type-query-this [state this-kind reference-kind start end plain]
+      (output word-leaf state reference-kind (cast u32 start) (cast u32 end) plain))
+    ;; Entity values already carry the erased HIR type operand.
+    (action type-reference [state kind input] input)
+    (action word-leaf
+            [state kind start end plain]
+            (output leaf state kind start end))
+    (action type-literal [state kind literal-kind start end]
+      (output leaf state kind (cast u32 start) (cast u32 end)))
+    (action negative-type-literal
+            [state kind start number-start end literal-kind operator]
+            (output leaf state kind (cast u32 start) (cast u32 end)))
+    (action new-module-reference-context [state] 0)
+    (action module-reference-part [state context start end] 0)
+    (action module-reference-record [state context reference] 0)
+    (action postfix-chain-result [state value optional] value)
+    (action-compiler statement-node
+                     [state kind name-start name-end start end immediates
+                      operands]
+                     emit-statement-node)
+    (action register-binding
+            [state start end]
+            [result]
+            (let* [result
+                    (experiments.react-hir-frontend.ir-builder.add-binding! (.builder state)
+                                          (.scope state)
+                                          start
+                                          end)]
+              ((output-role check-build) state result)))
+    (action operation-end
+            [state operation end]
+            [arena result]
+            (let* [arena (.arena (.builder state))
+                  result
+                    (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state)
+                                          operation
+                                          (load (p/index (.op-starts arena)
+                                                         (cast i64 operation)))
+                                          end)]
+              ((output-role check-build) state result)))
+    (action operation-attribute
+            [state operation value]
+            ((output-role check-build) state
+               (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) operation value)))
+    (action-compiler value-node
+                     [state kind name-start name-end start end immediates
+                      operands]
+                     emit-value-node)
+    (action optional-expression
+            [state expression kind]
+            [arena definition-kind definition-index]
+            (do
+              (if (= (.error state) (output-role ok-error))
+                  (let* [arena (.arena (.builder state))]
+                    (if (< (.value expression) (.value-count arena))
+                        (let* [definition-kind
+                                (load (p/index (.value-def-kinds arena)
+                                               (cast i64 (.value expression))))
+                              definition-index
+                                (load (p/index (.value-def-indices arena)
+                                               (cast i64 (.value expression))))]
+                          (if (and (= definition-kind
+                                      (cast u8 experiments.react-hir-frontend.ir.DEF-OP-RESULT))
+                                   (< definition-index (.op-count arena)))
+                              (store! (p/index (.opcodes arena)
+                                               (cast i64 definition-index))
+                                      (cast u16 kind))
+                              0))
+                        0))
+                  0)
+              expression))
+    (action template-type-quasi
+            [state context kind start end tail]
+            [start32 end32 quasi]
+            (let* [start32 (cast u32 start) end32 (cast u32 end)
+                  quasi (output value-node state kind start32 end32
+                            start32 end32 [] [])]
+              (output list-push state context (output expression-value quasi))))
+    (action template-type-node
+            [state kind start end mark]
+            [scratch arena value operation-result operation count quasi-count
+             index operand]
+            (let* [scratch (.scratch state)
+                  arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start
+                                     end
+                                     (cast u32 1))
+                  operation ((output-role check-build) state operation-result)
+                  count (- (.value-count scratch) mark)
+                  quasi-count (p/idiv (+ count 1) 2)
+                  (mut index) 0]
+              (loop (if (>= (load index) quasi-count)
+                        (break)
+                        (let* [operand
+                                (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                      operation
+                                                      (load (p/index (.values scratch)
+                                                                     (+ mark
+                                                                        (* (load index)
+                                                                           2)))))]
+                          ((output-role check-build) state operand)
+                          (set! index (+ (load index) 1)))))
+              (store! index 0)
+              (loop (if (>= (load index) (- quasi-count 1))
+                        (break)
+                        (let* [operand
+                                (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                      operation
+                                                      (load (p/index (.values scratch)
+                                                                     (+ mark
+                                                                        (+ (* (load index)
+                                                                              2)
+                                                                           1)))))]
+                          ((output-role check-build) state operand)
+                          (set! index (+ (load index) 1)))))
+              (set! (.value-count scratch) mark)
+              ((output-role expression-result-type)
+                :value value
+                :start start
+                :end end)))
+    (action value-attribute
+            [state expression attribute]
+            [arena definition-kind definition-index]
+            (if (= (.error state) (output-role ok-error))
+                (let* [arena (.arena (.builder state))]
+                  (if (< (.value expression) (.value-count arena))
+                      (let* [definition-kind
+                              (load (p/index (.value-def-kinds arena)
+                                             (cast i64 (.value expression))))
+                            definition-index
+                              (load (p/index (.value-def-indices arena)
+                                             (cast i64 (.value expression))))]
+                        (if (and (= definition-kind (cast u8 experiments.react-hir-frontend.ir.DEF-OP-RESULT))
+                                 (< definition-index (.op-count arena)))
+                            ((output-role check-build) state
+                               (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                          definition-index
+                                                          attribute))
+                            0))
+                      0))
+                0))
+    (action property-key [state kind start end] (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+    (action value-property-key [state expression key start end]
+      (if (= (.error state) (output-role ok-error))
+          (output value-name-span state expression start end)
+          0))
+    (action value-name-span
+            [state expression start end]
+            [arena definition]
+            (let* [arena (.arena (.builder state))
+                  definition
+                    (load (p/index (.value-def-indices arena)
+                                   (cast i64 (.value expression))))]
+              ((output-role check-build) state
+                 (experiments.react-hir-frontend.ir-builder.set-op-name-span! (.builder state)
+                                            definition
+                                            start
+                                            end))))
+    (action list-extend-last-end
+            [state context end]
+            [scratch value arena definition]
+            (let* [scratch (.scratch state)
+                  value
+                    (load (p/index (.values scratch)
+                                   (- (.value-count scratch) 1)))
+                  arena (.arena (.builder state))
+                  definition
+                    (load (p/index (.value-def-indices arena) (cast i64 value)))]
+              (store! (p/index (.op-ends arena) (cast i64 definition)) end)))
+    (action function-type-parameters [state function parse] (do parse 0))
+    (action function-parameter [state function parse] (do parse 0))
+    (action function-return-type [state function parse] (do parse 0))
+    (action function-header-end
+            [state function]
+            [arena]
+            (let* [arena (.arena (.builder state))]
+              (if (> (.op-count arena) (cast u32 0))
+                  (load (p/index (.op-ends arena)
+                                 (cast i64 (- (.op-count arena) (cast u32 1)))))
+                  ((output-role current-position) state))))
+    (action function-signature
+            [state function flag]
+            ((output-role check-build) state
+               (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) function flag)))
+        (action enter-function [state start name-start name-end kind declaration producing]
+      [parent-block parent-scope parent-function parent-break parent-continue parent-terminated
+       binding value result operation region _attached entry scope parent-parameters]
+      (let* [parent-parameters (output enter-parameter-names state start)
+             parent-block (.block state) parent-scope (.scope state) parent-function (.function-scope state)
+             parent-break (.break-target state) parent-continue (.continue-target state) parent-terminated (.terminated state)]
+        (if (and declaration (!= name-start name-end))
+          (let* [binding (experiments.react-hir-frontend.ir-builder.add-binding! (.builder state) parent-scope (cast u32 name-start) (cast u32 name-end))]
+            ((output-role check-build) state binding)) 0)
+        (let* [value (.value-count (.arena (.builder state)))
+               result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) parent-block kind (cast u32 name-start) (cast u32 name-end)
+                        (cast u32 start) (cast u32 start) (if producing (cast u32 1) (cast u32 0)))
+               operation ((output-role check-build) state result)
+               region ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.add-region! (.builder state) operation))
+               _attached ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.add-op-region! (.builder state) operation region))
+               entry ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region))
+               scope ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state) parent-scope
+                       (cast u32 start) (cast u32 (.source-size state))))]
+          (set! (.scope state) scope)
+          (if (and (not declaration) (!= name-start name-end))
+            (let* [binding (experiments.react-hir-frontend.ir-builder.add-binding! (.builder state) scope (cast u32 name-start) (cast u32 name-end))]
+              ((output-role check-build) state binding)) 0)
+          (if (or (= kind experiments.react-hir-frontend.ir.OP-JS-ARROW) (= kind experiments.react-hir-frontend.ir.OP-JS-ASYNC-ARROW))
+            (do (set! (.block state) entry) (set! (.function-scope state) scope) (set! (.terminated state) false)) 0)
+          (experiments.react-hir-frontend.hir-output.FunctionContext :parent-parameters parent-parameters :parent-block parent-block :parent-scope parent-scope :parent-function parent-function
+            :parent-break parent-break :parent-continue parent-continue :parent-terminated parent-terminated
+            :value value :operation operation :entry entry :scope scope :start (cast u32 start)))))
+    (action function-id [context] (.operation context))
+    (action prepare-function-body [state context]
+      (do (set! (.block state) (.entry context)) (set! (.scope state) (.scope context))
+          (set! (.function-scope state) (.scope context))
+          (set! (.break-target state) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+          (set! (.continue-target state) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)) (set! (.terminated state) false) 0))
+    (action function-parameter-value [state context value] 0)
+    (action function-type-parameters-value [state context value] 0)
+    (action function-return-type-value [state context value] 0)
+    (action finish-function [state context end fallthrough]
+      (do
+        (if (and (= (.error state) (output-role ok-error)) (not (.terminated state)))
+          ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) fallthrough
+            (cast u32 0) (cast u32 0) (cast u32 end) (cast u32 end) (cast u32 0))) 0)
+        ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) (cast u32 end)))
+        ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state) (.operation context) (.start context) (cast u32 end)))
+        ((output-role expression-result-type) :value (.value context) :start (.start context) :end (cast u32 end))))
+    (action leave-function [state context completed]
+      (do (output restore-parameter-names state (.parent-parameters context))
+          (set! (.block state) (.parent-block context)) (set! (.scope state) (.parent-scope context))
+          (set! (.function-scope state) (.parent-function context)) (set! (.break-target state) (.parent-break context))
+          (set! (.continue-target state) (.parent-continue context)) (set! (.terminated state) (.parent-terminated context)) 0))
+    (action function-result [state value] value)
+
+    ;; Compatibility for remaining native method strategies. New
+    ;; attributed rules call the scoped constructors directly with parsed values.
+    
+
+    (action declared-pattern-name [state kind start end] [binding _names]
+      (let* [_names (output record-parameter-name state start end) binding (experiments.react-hir-frontend.ir-builder.add-binding! (.builder state) (.scope state) (cast u32 start) (cast u32 end))]
+        ((output-role check-build) state binding)
+        (output leaf state kind (cast u32 start) (cast u32 end))))
+    (action declared-pattern-optional [state value] value)
+    (action declared-pattern-annotation [state value annotation] value)
+    (action declared-pattern-commit [state value] 0)
+    (action enter-declaration [state start kind] 0)
+    (action finish-declaration [state context operation end]
+      (output declaration-finish state operation end))
+    (action leave-declaration [state context completed] 0)
+    (action declaration-finish
+            [state operation end]
+            [arena result]
+            (if (!= operation (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                (let* [arena (.arena (.builder state))
+                      result
+                        (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state)
+                                              operation
+                                              (load (p/index (.op-starts arena)
+                                                             (cast i64
+                                                                   operation)))
+                                              end)]
+                  ((output-role check-build) state result))
+                0))
+    (action declarator
+            [state opcode ambient-op undefined-op name-start name-end start end
+             kind mode input]
+            [value result operation operand attribute]
+            (let* [value
+                    (if (= mode 1)
+                        (.value ((output-role emit-value-op) state
+                                   undefined-op
+                                   name-end
+                                   name-end))
+                        input)
+                  result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     (if (= mode 2) ambient-op opcode)
+                                     name-start
+                                     name-end
+                                     start
+                                     end
+                                     (cast u32 0))
+                  operation ((output-role check-build) state result)]
+              (if (!= mode 2)
+                  (let* [operand
+                          (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                operation
+                                                value)]
+                    ((output-role check-build) state operand))
+                  0)
+              (let* [attribute
+                      (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                 operation
+                                                 (+ kind
+                                                    (if (= mode 1)
+                                                        experiments.react-hir-frontend.ir.DECL-UNINITIALIZED
+                                                        (if (= mode 2)
+                                                            experiments.react-hir-frontend.ir.DECL-AMBIENT
+                                                            (cast u64 0)))))]
+                ((output-role check-build) state attribute))
+              operation))
+    (action finish-statement-modifiers [state start flags] 0)
+    (action statement-modifiers-marker
+            [state start end]
+            [operation]
+            (let* [operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     experiments.react-hir-frontend.ir.OP-JS-EXPORT
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start
+                                     end
+                                     (cast u32 0))]
+              ((output-role check-build) state operation)))
+    
+    (action statement-list-node
+            [state kind name-start name-end start end attribute context]
+            [result operation index operand]
+            (let* [result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     name-start
+                                     name-end
+                                     start
+                                     end
+                                     (cast u32 0))
+                  operation ((output-role check-build) state result)
+                  (mut index) context]
+              (loop (if (>= (load index) (.value-count (.scratch state)))
+                        (break)
+                        (do
+                          (let* [operand
+                                  (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                        operation
+                                                        (load (p/index (.values (.scratch state))
+                                                                       (load index))))]
+                            ((output-role check-build) state operand))
+                          (set! index (+ (load index) 1)))))
+              (set! (.value-count (.scratch state)) context)
+              ((output-role check-build) state
+                 (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                            operation
+                                            attribute))
+              operation))
+    (action import-local [state specifier start end] 0)
+    (action enter-module-chain [state]
+      (experiments.react-hir-frontend.hir-output.ModuleContext :parent-block (.block state) :parent-scope (.scope state)
+        :parent-terminated (.terminated state) :mark (.value-count (.scratch state))))
+    (action leave-module-chain [state context completed]
+      (do (set! (.block state) (.parent-block context)) (set! (.scope state) (.parent-scope context))
+          (set! (.terminated state) (.parent-terminated context)) (set! (.value-count (.scratch state)) (.mark context)) 0))
+    (action module-element-value [state value] 0)
+    (action module-enter
+            [state context kind name-start name-end start end flags bodyless
+             scope-start]
+            [result operation region-result region attached block-result block
+             scope-result scope]
+            (let* [result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     name-start
+                                     name-end
+                                     start
+                                     end
+                                     (cast u32 0))
+                  operation ((output-role check-build) state result)]
+              ((output-role check-build) state
+                 (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) operation flags))
+              (if bodyless
+                  0
+                  (let* [region-result
+                          (experiments.react-hir-frontend.ir-builder.add-region! (.builder state) operation)
+                        region ((output-role check-build) state region-result)
+                        attached
+                          (experiments.react-hir-frontend.ir-builder.add-op-region! (.builder state)
+                                                  operation
+                                                  region)
+                        block-result
+                          (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+                        block ((output-role check-build) state block-result)
+                        scope-result
+                          (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state)
+                                              (.scope state)
+                                              scope-start
+                                              (cast u32 (.source-size state)))
+                        scope ((output-role check-build) state scope-result)]
+                    ((output-role check-build) state attached)
+                    ((output-role push-scratch-value) state (.block state))
+                    ((output-role push-scratch-value) state (.scope state))
+                    ((output-role push-scratch-value) state operation)
+                    ((output-role push-scratch-value) state scope)
+                    (set! (.block state) block)
+                    (set! (.scope state) scope)
+                    (set! (.terminated state) false)
+                    0))))
+    (action enter-module-body [state context start] 0)
+    (action finish-module-body [state chain body-context yield-op start end]
+      [context index saved-block saved-scope operation scope]
+      (let* [context (.mark chain)] (if (not (.terminated state))
+                  ((output-role check-build) state
+                     (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                      (.block state)
+                                      yield-op
+                                      (cast u32 0)
+                                      (cast u32 0)
+                                      end
+                                      end
+                                      (cast u32 0)))
+                  0)
+(let* [(mut index) (- (.value-count (.scratch state)) 4)]
+                (loop (if (< (load index) context)
+                          (break)
+                          (let* [saved-block
+                                  (load (p/index (.values (.scratch state))
+                                                 (load index)))
+                                saved-scope
+                                  (load (p/index (.values (.scratch state))
+                                                 (+ (load index) 1)))
+                                operation
+                                  (load (p/index (.values (.scratch state))
+                                                 (+ (load index) 2)))
+                                scope
+                                  (load (p/index (.values (.scratch state))
+                                                 (+ (load index) 3)))]
+                            ((output-role check-build) state
+                               (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state)
+                                                     operation
+                                                     (load (p/index (.op-starts (.arena (.builder state)))
+                                                                    (cast i64
+                                                                          operation)))
+                                                     end))
+                            ((output-role check-build) state
+                               (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state)
+                                                       scope
+                                                       end))
+                            (set! (.block state) saved-block)
+                            (set! (.scope state) saved-scope)
+                            (set! index (- (load index) 4))
+                            (if (>= (load index) context)
+                                ((output-role check-build) state
+                                   (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                                    (.block state)
+                                                    yield-op
+                                                    (cast u32 0)
+                                                    (cast u32 0)
+                                                    end
+                                                    end
+                                                    (cast u32 0)))
+                                0))))
+                (set! (.value-count (.scratch state)) context))
+0))
+    (action leave-module-body [state body-context completed] 0)
+    (action declaration-initializer [state parsed]
+      ((output-role expression-result-type)
+        :value (cast u32 experiments.react-hir-frontend.ir.INVALID-ID) :start (cast u32 0) :end (cast u32 0)))
+    (action enter-for-scope [state start] [result scope context]
+      (let* [result (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state) (.scope state) start (cast u32 (.source-size state)))
+            scope ((output-role check-build) state result)
+            context (experiments.react-hir-frontend.hir-output.ForScope :parent (.scope state) :scope scope :block (.block state) :terminated (.terminated state))]
+        (set! (.scope state) scope) context))
+    (action leave-for-scope [state context completed]
+      (do (set! (.scope state) (.parent context))
+          (if (not completed)
+            (do (set! (.block state) (.block context)) (set! (.terminated state) (.terminated context))) 0) 0))
+    (action enter-for [state scope start header-position]
+      [arena origin region header-result header update-result update body-result body exit-result exit context]
+      (let* [arena (.arena (.builder state)) origin (.block state)
+            region (load (p/index (.block-regions arena) (cast i64 origin)))
+            header-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            header ((output-role check-build) state header-result)
+            update-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            update ((output-role check-build) state update-result)
+            body-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            body ((output-role check-build) state body-result)
+            exit-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            exit ((output-role check-build) state exit-result)
+            context (experiments.react-hir-frontend.hir-output.ForContext :origin origin :terminated (.terminated state)
+              :parent-break (.break-target state) :parent-continue (.continue-target state)
+              :header header :update update :body body :exit exit)]
+        (output branch-at state origin header header-position)
+        (set! (.block state) header) (set! (.terminated state) false) context))
+    (action for-condition [state context start condition branch-end]
+      [result branch operand yes no]
+      (do
+        (if (= (.value condition) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+          (output branch-at state (.block state) (.body context) branch-end)
+          (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) experiments.react-hir-frontend.ir.OP-COND-BR
+                  (cast u32 0) (cast u32 0) start branch-end (cast u32 0))
+                branch ((output-role check-build) state result)
+                operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch (.value condition))
+                yes (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.body context))
+                no (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.exit context))]
+            ((output-role check-build) state operand) ((output-role check-build) state yes)
+            ((output-role check-build) state no) 0))
+        (set! (.block state) (.update context)) (set! (.terminated state) false) 0))
+    (action prepare-for-body [state context update-end]
+      (do (output branch-at state (.block state) (.header context) update-end)
+          (set! (.break-target state) (.exit context)) (set! (.continue-target state) (.update context))
+          ((output-role publish-loop-labels) state (.update context))
+          (set! (.block state) (.body context)) (set! (.terminated state) false) 0))
+    (action finish-for [state scope context start initializer condition update end continuation]
+      (do (if (not (.terminated state))
+            (output branch-at state (.block state) (.update context) continuation) 0)
+          ((output-role check-build) state (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope scope) continuation))
+          (set! (.block state) (.exit context)) (set! (.terminated state) false) 0))
+    (action leave-for [state context completed]
+      (do (set! (.break-target state) (.parent-break context))
+          (set! (.continue-target state) (.parent-continue context))
+          (if (not completed)
+            (do (set! (.block state) (.origin context)) (set! (.terminated state) (.terminated context))) 0) 0))
+    (action enter-iterator [state start]
+      [scope-result scope arena origin region header-result header body-result body exit-result exit context]
+      (let* [scope-result (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state) (.scope state) start (cast u32 (.source-size state)))
+             scope ((output-role check-build) state scope-result)
+             arena (.arena (.builder state)) origin (.block state)
+             region (load (p/index (.block-regions arena) (cast i64 origin)))
+             header-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+             header ((output-role check-build) state header-result)
+             body-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+             body ((output-role check-build) state body-result)
+             exit-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+             exit ((output-role check-build) state exit-result)
+             context (experiments.react-hir-frontend.hir-output.IteratorContext :parent-scope (.scope state) :scope scope :origin origin
+               :terminated (.terminated state) :parent-break (.break-target state)
+               :parent-continue (.continue-target state) :header header :body body :exit exit)]
+        (set! (.scope state) scope) (set! (.block state) body) context))
+    (action iterator-binding-value [state] (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+    (action iterator-source [state context] (set! (.block state) (.origin context)))
+    (action prepare-iterator-body [state context start iterator-kind target iterable header-end
+        iterator-init-op iterator-next-op branch-op declare-op assign-op]
+      [arena origin iterator-value init-result init-op init-operand init-kind next-value next-result next-op
+       next-operand branch-result branch condition-operand body-successor exit-successor
+       declaration-result declaration operand kind-result assignment-result assignment target-operand value-operand]
+      (let* [arena (.arena (.builder state)) origin (.block state)
+             iterator-value (.value-count arena)
+             init-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) origin iterator-init-op
+               (cast u32 0) (cast u32 0) (.start iterable) (.end iterable) (cast u32 1))
+             init-op ((output-role check-build) state init-result)
+             init-operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) init-op (.value iterable))
+             init-kind (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) init-op (cast u64 iterator-kind))]
+        ((output-role check-build) state init-operand)
+        ((output-role check-build) state init-kind)
+        ((output-role emit-branch) state origin (.header context))
+        (set! (.block state) (.header context)) (set! (.terminated state) false)
+        (let* [next-value (.value-count arena)
+               next-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.header context) iterator-next-op
+                 (cast u32 0) (cast u32 0) start header-end (cast u32 2))
+               next-op ((output-role check-build) state next-result)
+               next-operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) next-op iterator-value)
+               branch-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.header context) branch-op
+                 (cast u32 0) (cast u32 0) start header-end (cast u32 0))
+               branch ((output-role check-build) state branch-result)
+               condition-operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch next-value)
+               body-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.body context))
+               exit-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.exit context))]
+          ((output-role check-build) state next-operand)
+          ((output-role check-build) state condition-operand)
+          ((output-role check-build) state body-successor)
+          ((output-role check-build) state exit-successor)
+          (set! (.block state) (.body context))
+          (if (!= (.kind target) (cast u64 0))
+            (let* [declaration-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.body context) declare-op
+                     (.start target) (.end target) (.declaration-start target) (.end target) (cast u32 0))
+                   declaration ((output-role check-build) state declaration-result)
+                   operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) declaration (+ next-value (cast u32 1)))
+                   kind-result (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) declaration (.kind target))]
+              ((output-role check-build) state operand) ((output-role check-build) state kind-result))
+            (let* [assignment-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.body context) assign-op
+                     (cast u32 0) (cast u32 0) (.start target) header-end (cast u32 1))
+                   assignment ((output-role check-build) state assignment-result)
+                   target-operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) assignment (.value target))
+                   value-operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) assignment (+ next-value (cast u32 1)))]
+              ((output-role check-build) state target-operand) ((output-role check-build) state value-operand))))
+        (set! (.break-target state) (.exit context)) (set! (.continue-target state) (.header context))
+        ((output-role publish-loop-labels) state (.header context))
+        (set! (.terminated state) false) (cast u32 0)))
+    (action finish-iterator [state context start iterator-kind target iterable left end continuation] [scope-end]
+      (do (if (not (.terminated state))
+            ((output-role emit-branch) state (.block state) (.header context)) 0)
+          (let* [scope-end (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) continuation)]
+            ((output-role check-build) state scope-end))
+          (set! (.block state) (.exit context)) (set! (.terminated state) false) 0))
+    (action leave-iterator [state context completed]
+      (do (set! (.scope state) (.parent-scope context))
+          (set! (.break-target state) (.parent-break context))
+          (set! (.continue-target state) (.parent-continue context))
+          (if (not completed)
+            (do (set! (.block state) (.origin context)) (set! (.terminated state) (.terminated context))) 0) 0))
+    (action control-target
+            [state continue? labeled start end]
+            (if labeled
+                ((output-role resolve-label-target) state start end continue?)
+                (if continue? (.continue-target state) (.break-target state))))
+    (action control-transfer
+            [state start end continue? labeled label-start label-end target]
+            (do
+              ((output-role emit-branch) state (.block state) target)
+              (set! (.terminated state) true)
+              0))
+    (action enter-label [state start name-end kind]
+      [slot result operation active]
+      (let* [slot (.label-count state)
+            result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) kind
+              (cast u32 0) (cast u32 0) start name-end (cast u32 0))
+            operation ((output-role check-build) state result)]
+        ((output-role check-build) state
+          (experiments.react-hir-frontend.ir-builder.set-op-name-span! (.builder state) operation start name-end))
+        (let* [active (if (= (.error state) (output-role ok-error))
+                       ((output-role push-label) state start name-end) false)]
+          (experiments.react-hir-frontend.hir-output.LabelContext :slot slot :operation operation :active active))))
+    (action finish-label [state context start name-end end]
+      (do
+        ((output-role check-build) state
+          (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state) (.operation context) start end))
+        0))
+    (action leave-label [state context completed]
+      [target]
+      (do
+        (if (.active context)
+          (let* [target (load (p/index (.label-break-targets state) (.slot context)))]
+            ((output-role pop-label) state)
+            (if (and completed (!= target (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)))
+              (do
+                (if (not (.terminated state))
+                  ((output-role emit-branch) state (.block state) target) 0)
+                (set! (.block state) target)
+                (set! (.terminated state) false)) 0)) 0)
+        0))
+    (action enter-try [state start kind] [result operation]
+      (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) kind
+              (cast u32 0) (cast u32 0) start start (cast u32 0))
+            operation ((output-role check-build) state result)]
+        (experiments.react-hir-frontend.hir-output.TryContext :operation operation :block (.block state) :scope (.scope state)
+          :terminated (.terminated state))))
+    (action finish-try [state context start end continuation]
+      ((output-role check-build) state
+        (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state) (.operation context) start continuation)))
+    (action leave-try [state context completed]
+      (do (set! (.block state) (.block context)) (set! (.scope state) (.scope context))
+          (set! (.terminated state) (.terminated context)) 0))
+    (action enter-try-region [state operation mode position]
+      [parent-scope scope scope-result region-result region attached entry-result entry context]
+      (let* [parent-scope (.scope state)
+            scope (if (= mode 1)
+              (let* [scope-result (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state) parent-scope position
+                        (cast u32 (.source-size state)))]
+                ((output-role check-build) state scope-result)) parent-scope)
+            region-result (experiments.react-hir-frontend.ir-builder.add-region! (.builder state) operation)
+            region ((output-role check-build) state region-result)
+            attached (experiments.react-hir-frontend.ir-builder.add-op-region! (.builder state) operation region)
+            entry-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            entry ((output-role check-build) state entry-result)
+            context (experiments.react-hir-frontend.hir-output.TryRegionContext :parent-scope parent-scope :scope scope
+              :block (.block state) :terminated (.terminated state))]
+        ((output-role check-build) state attached)
+        (set! (.scope state) scope) (set! (.block state) entry)
+        (set! (.terminated state) false) context))
+    (action try-parameter [state present] 0)
+    (action finish-try-region [state context operation mode start parameter end continuation yield-op]
+      (do (if (not (.terminated state))
+            (do ((output-role check-build) state
+                  (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) yield-op
+                    (cast u32 0) (cast u32 0) continuation continuation (cast u32 0)))
+                (set! (.terminated state) true)) 0)
+          (if (= mode 1)
+            ((output-role check-build) state
+              (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) continuation)) 0) 0))
+    (action leave-try-region [state context completed]
+      (do (set! (.scope state) (.parent-scope context))
+          (set! (.block state) (.block context))
+          (set! (.terminated state) (.terminated context)) 0))
+    (action function-expression-return-value
+            [state kind value]
+            [body result operation operand]
+            (let* [body value
+                  result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     (.start body)
+                                     (.end body)
+                                     (cast u32 0))
+                  operation ((output-role check-build) state result)
+                  operand
+                    (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                          operation
+                                          (.value body))]
+              ((output-role check-build) state operand)
+              (set! (.terminated state) true)
+              (.end body)))
+    (action enter-template [state kind start tagged] (.value-count (.scratch state)))
+    (action leave-template [state context completed] (do (set! (.value-count (.scratch state)) context) 0))
+    (action template-quasi [state context start end tail] 0)
+    (action template-expression
+            [state context value]
+            ((output-role push-scratch-value) state value))
+    (action tagged-value
+            [state kind input template]
+            (output value-node state kind (cast u32 0) (cast u32 0)
+              (output expression-start input) (output expression-end template)
+              [] [(output expression-value input) (output expression-value template)]))
+    (action template-value
+            [state context kind start end]
+            ((output-role emit-scratch-list-op) state kind start end context))
+    (action class-parameter-decorators-open [state] 0)
+    (action parameter-decorator [state start kind expression]
+      (output statement-node state kind (cast u32 0) (cast u32 0)
+        start (output expression-end expression) [] [(output expression-value expression)]))
+    (action class-parameter-decorator-push [state context kind start expression]
+      (output statement-node state kind (cast u32 0) (cast u32 0)
+        (cast u32 start) (output expression-end expression) [] [(output expression-value expression)]))
+    (action class-parameter-finish [state context kind flags start end] [result operation]
+      (do
+        (if (!= flags 0)
+            (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) kind
+                           (cast u32 0) (cast u32 0) (cast u32 start) (cast u32 end) (cast u32 0))
+                  operation ((output-role check-build) state result)]
+              ((output-role check-build) state
+                (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state) operation (cast u64 flags)))) 0)
+        0))
+    (action export-alias [state specifier start end] 0)
+    (action class-heritage-element
+            [state value]
+            ((output-role push-scratch-value) state value))
+    (action class-element-prepare [state] 0)
+    (action class-element-append [state member] 0)
+    (action enter-class [state start name-start name-end producing] [context]
+      (let* [context (p/alloc-stack experiments.react-hir-frontend.hir-output.ClassContext)]
+        (store! context (experiments.react-hir-frontend.hir-output.ClassContext
+          :parent-block (.block state) :parent-scope (.scope state) :parent-terminated (.terminated state)
+          :mark (cast i64 0) :value (cast u32 0) :operation (cast u32 0) :entry (cast u32 0) :scope (cast u32 0))) context))
+    (action class-header [state context]
+      (do (set! (.mark context) (.value-count (.scratch state))) 0))
+    (action begin-class-body [state context start name-start name-end kind producing base]
+      [value result operation index count operand region-result region attached entry-result entry scope-result scope binding]
+                    (let* [value (.value-count (.arena (.builder state)))
+                    result
+                      (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                       (.parent-block context)
+                                       kind
+                                       name-start
+                                       name-end
+                                       start
+                                       start
+                                       (if producing (cast u32 1) (cast u32 0)))
+                    operation ((output-role check-build) state result)]
+                (if (!= (.value base) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                    ((output-role check-build) state
+                       (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                             operation
+                                             (.value base)))
+                    0)
+                (let* [count (- (.value-count (.scratch state)) (.mark context))
+                      (mut index) (.mark context)]
+                  (loop (if (>= (load index) (.value-count (.scratch state)))
+                            (break)
+                            (do
+                              ((output-role check-build) state
+                                 (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                       operation
+                                                       (load (p/index (.values (.scratch state))
+                                                                      (load index)))))
+                              (set! index (+ (load index) 1)))))
+                  ((output-role check-build) state
+                     (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                operation
+                                                (p/ior (if (!= (.value base)
+                                                               (cast u32
+                                                                     experiments.react-hir-frontend.ir.INVALID-ID))
+                                                           (cast u64
+                                                                 experiments.react-hir-frontend.ir.CLASS-HAS-SUPER)
+                                                           (cast u64 0))
+                                                       (p/ishl (cast u64 count)
+                                                               (cast u64
+                                                                     experiments.react-hir-frontend.ir.CLASS-IMPLEMENTS-SHIFT)))))
+                  (set! (.value-count (.scratch state)) (.mark context)))
+                (let* [region-result
+                        (experiments.react-hir-frontend.ir-builder.add-region! (.builder state) operation)
+                      region ((output-role check-build) state region-result)
+                      attached
+                        (experiments.react-hir-frontend.ir-builder.add-op-region! (.builder state)
+                                                operation
+                                                region)
+                      entry-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+                      entry ((output-role check-build) state entry-result)
+                      scope-result
+                        (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state)
+                                            (.parent-scope context)
+                                            start
+                                            (cast u32 (.source-size state)))
+                      scope ((output-role check-build) state scope-result)]
+                  ((output-role check-build) state attached)
+                  (if (and producing (!= name-start name-end))
+                      (let* [binding
+                              (experiments.react-hir-frontend.ir-builder.add-binding! (.builder state)
+                                                    scope
+                                                    name-start
+                                                    name-end)]
+                        ((output-role check-build) state binding))
+                      0)
+                  (set! (.block state) entry)
+                  (set! (.scope state) scope)
+                  (set! (.terminated state) false)
+                  (set! (.value context) value) (set! (.operation context) operation)
+                  (set! (.entry context) entry) (set! (.scope context) scope) 0)))
+    (action class-scope-start [state context start body-start] start)
+    (action finish-class [state context start body-start end parameters base yield-op]
+      (do                     ((output-role check-build) state
+                       (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                        (.entry context)
+                                        yield-op
+                                        (cast u32 0)
+                                        (cast u32 0)
+                                        (- end (cast u32 1))
+                                        (- end (cast u32 1))
+                                        (cast u32 0)))
+                    ((output-role check-build) state
+                       (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) end))
+                    ((output-role check-build) state
+                       (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state)
+                                             (.operation context)
+                                             start
+                                             end))
+
+          ((output-role expression-result-type) :value (.value context) :start start :end end)))
+    (action leave-class [state context completed]
+      (do (set! (.block state) (.parent-block context)) (set! (.scope state) (.parent-scope context))
+          (set! (.terminated state) (.parent-terminated context)) 0))
+    (action enter-static-block [state kind name-start name-end member-start]
+      [parent-block parent-scope parent-terminated block-result block-op region-result region _attached entry-result entry]
+      (let* [parent-block (.block state)
+                  parent-scope (.scope state)
+                  parent-terminated (.terminated state)
+                  block-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     parent-block
+                                     kind
+                                     name-start
+                                     name-end
+                                     member-start
+                                     name-start
+                                     (cast u32 0))
+                  block-op
+                    ((output-role check-build) state
+                       block-result)
+                  region-result
+                    (experiments.react-hir-frontend.ir-builder.add-region! (.builder state)
+                                         block-op)
+                  region
+                    ((output-role check-build) state
+                       region-result)
+                  _attached
+                    ((output-role check-build) state
+                       (experiments.react-hir-frontend.ir-builder.add-op-region! (.builder state)
+                                               block-op
+                                               region))
+                  entry-result
+                    (experiments.react-hir-frontend.ir-builder.add-block! (.builder state)
+                                        region)
+                  entry
+                    ((output-role check-build) state
+                       entry-result)]
+              (set! (.block state) entry)
+              (set! (.terminated state) false)
+              (experiments.react-hir-frontend.hir-output.StaticBlockContext :parent-block parent-block :parent-scope parent-scope
+                :parent-terminated parent-terminated :operation block-op)))
+    (action finish-static-block [state context kind yield-op member-start end]
+      (do (if (and (= (.error state) (output-role ok-error)) (not (.terminated state)))
+            ((output-role check-build) state
+              (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) yield-op
+                (cast u32 0) (cast u32 0) end end (cast u32 0))) 0)
+          ((output-role check-build) state
+            (experiments.react-hir-frontend.ir-builder.set-op-span! (.builder state) (.operation context) member-start end)) 0))
+    (action leave-static-block [state context completed]
+      (do (set! (.block state) (.parent-block context)) (set! (.scope state) (.parent-scope context))
+          (set! (.terminated state) (.parent-terminated context)) 0))
+    (action enter-member-decorators [state start] 0)
+    (action leave-member-decorators [state context completed] 0)
+    
+    (action class-index-signature
+            [state kind name-start name-end start end flags key-type annotation]
+            (output statement-node
+                    state
+                    kind
+                    name-start
+                    name-end
+                    start
+                    end
+                    [flags]
+                    []))
+    (action class-field-record
+            [state kind name-start name-end start end flags key initializer
+             annotation]
+            (output statement-node
+                    state
+                    kind
+                    name-start
+                    name-end
+                    start
+                    end
+                    [flags]
+                    [(optional-operand (!= key (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)) key)
+                     (optional-operand (!= initializer (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                                       initializer)]))
+    (action enter-method [state kind name-start name-end start flags key] 0)
+    (action method-function-start [member-start header-start] member-start)
+    (action method-function-name [name] name)
+    (action prepare-method-header [state context flags key parameters]
+      (do (output operation-attribute state (.operation context) flags)
+          (if (!= key (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+            ((output-role check-build) state
+              (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) (.operation context) key)) 0)
+          (output function-type-parameters-value state context parameters) 0))
+    (action finish-method [state method-context function-result] 0)
+    (action leave-method [state method-context completed] 0)
+    (action prepare-method-signature [state context flags] (output operation-attribute state (.operation context) flags))
+    (action finish-method-signature [state context flags yield-op position]
+      (do ((output-role check-build) state
+            (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) yield-op
+              (cast u32 0) (cast u32 0) position position (cast u32 0)))
+          (set! (.terminated state) true) 0))
+    (action enter-jsx [state kind start]
+      (.value-count (.scratch state)))
+    (action leave-jsx [state context completed] 0)
+    (action jsx-tag [state context start end fragment complex] 0)
+    (action jsx-type-arguments [state context parse] (do parse 0))
+    (action jsx-opening-end [state context end self-closing] 0)
+    (action jsx-closing
+            [state context start end name-start name-end fragment complex]
+            0)
+    (action jsx-text [state context start end] 0)
+    (action jsx-attribute
+            [state context start end value complex]
+            (if (!= (.value value) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                ((output-role push-scratch-value) state (.value value))
+                0))
+    (action jsx-spread-attribute
+            [state context start end value]
+            ((output-role push-scratch-value) state (.value value)))
+    (action jsx-child
+            [state context value]
+            (if (!= (.value value) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                ((output-role push-scratch-value) state (.value value))
+                0))
+    (action jsx-container [state start end expression empty spread] expression)
+    (action jsx-string [state value] value)
+    (action jsx-value
+            [state context kind start end]
+            ((output-role emit-scratch-list-op) state kind start end context))
+    (action jsx-string-value
+            [state start end]
+            (output leaf state experiments.react-hir-frontend.ir.OP-JS-STRING start end))
+    (action enter-switch [state start discriminant]
+      [arena origin region exit-result exit parent-scope scope-result scope parent-break context]
+      (let* [arena (.arena (.builder state))
+                  origin (.block state)
+                  region
+                    (load (p/index (.block-regions arena) (cast i64 origin)))
+                  exit-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+                  exit ((output-role check-build) state exit-result)
+                  parent-scope (.scope state)
+                  scope-result
+                    (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state)
+                                        parent-scope
+                                        start
+                                        (cast u32 (.source-size state)))
+                  scope ((output-role check-build) state scope-result)
+                  parent-break (.break-target state)
+                  context (p/alloc-stack experiments.react-hir-frontend.hir-output.SwitchContext)]
+              (store! context
+                      (experiments.react-hir-frontend.hir-output.SwitchContext
+                        :region region
+                        :dispatch origin
+                        :default (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)
+                        :exit exit
+                        :previous (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)
+                        :falls false
+                        :scope scope
+                        :parent-scope parent-scope
+                        :parent-break parent-break
+                        :discriminant (.value discriminant)))
+              (set! (.scope state) scope)
+              (set! (.break-target state) exit)
+              context))
+    (action finish-switch [state context end]
+      (do (if (and (.falls context) (!= (.previous context) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)))
+            ((output-role emit-branch) state (.previous context) (.exit context)) 0)
+          ((output-role emit-branch) state (.dispatch context)
+            (if (= (.default context) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)) (.exit context) (.default context)))
+          ((output-role check-build) state
+            (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) end)) 0))
+    (action leave-switch [state context completed]
+      (do (set! (.scope state) (.parent-scope context)) (set! (.break-target state) (.parent-break context))
+          (set! (.block state) (.exit context)) (set! (.terminated state) false) 0))
+    (action enter-switch-case [state context start default?] [body-result body] (let* [body-result
+                    (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) (.region context))
+                  body ((output-role check-build) state body-result)]
+(if (and (.falls context)
+                       (!= (.previous context) (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)))
+                  ((output-role emit-branch) state (.previous context) body)
+                  0)
+(if (not default?)
+                  (do
+                    (set! (.block state) (.dispatch context))
+                    (set! (.terminated state) false))
+                  0)
+body))
+    (action switch-case-test [state context body start default? test header-end current-end]
+      [arena value comparison-result comparison lhs rhs next-result next branch-result branch condition yes no]
+      (do (if default?
+                    (set! (.default context) body)
+                    (let* [arena (.arena (.builder state))
+                          value (.value-count arena)
+                          comparison-result
+                            (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                             (.block state)
+                                             experiments.react-hir-frontend.ir.OP-JS-BINARY
+                                             (cast u32 0)
+                                             (cast u32 0)
+                                             start
+                                             current-end
+                                             (cast u32 1))
+                          comparison
+                            ((output-role check-build) state comparison-result)
+                          lhs
+                            (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                  comparison
+                                                  (.discriminant context))
+                          rhs
+                            (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                  comparison
+                                                  (.value test))
+                          next-result
+                            (experiments.react-hir-frontend.ir-builder.add-block! (.builder state)
+                                                (.region context))
+                          next ((output-role check-build) state next-result)
+                          branch-result
+                            (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                             (.block state)
+                                             experiments.react-hir-frontend.ir.OP-COND-BR
+                                             (cast u32 0)
+                                             (cast u32 0)
+                                             start
+                                             current-end
+                                             (cast u32 0))
+                          branch ((output-role check-build) state branch-result)
+                          condition
+                            (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch value)
+                          yes
+                            (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state)
+                                                    branch
+                                                    body)
+                          no
+                            (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state)
+                                                    branch
+                                                    next)]
+                      ((output-role check-build) state lhs)
+                      ((output-role check-build) state rhs)
+                      ((output-role check-build) state condition)
+                      ((output-role check-build) state yes)
+                      ((output-role check-build) state no)
+                      (set! (.dispatch context) next))) (set! (.block state) body) (set! (.terminated state) false) 0))
+    (action finish-switch-case [state context clause start test]
+      (do (set! (.previous context) (.block state)) (set! (.falls context) (not (.terminated state))) 0))
+    (action leave-switch-case [state clause completed] 0)
+    (action leaf
+            [state kind start end]
+            ((output-role emit-value-op) state
+               kind
+               start
+               end))
+    (action identifier-reference
+            [state start end]
+            [binding reference]
+            (let* [binding
+                    ((output-role find-binding) state
+                       start
+                       end)]
+              (if (!= binding (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                  (let* [reference
+                          (experiments.react-hir-frontend.ir-builder.add-reference! (.builder state)
+                                                  binding
+                                                  start
+                                                  end)]
+                    ((output-role check-build) state
+                       reference)
+                    ((output-role ensure-capture) state
+                       binding))
+                  0)))
+    (action spread-value
+            [parse-argument state opcode start-id]
+            [argument arena value operation-result op operand]
+            (let* [argument parse-argument
+                  arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start-id
+                                     (.end argument)
+                                     (cast u32 1))]
+              (let* [op
+                      ((output-role check-build) state
+                         operation-result)
+                    operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value argument))]
+                ((output-role check-build) state operand)
+                ((output-role expression-result-type)
+                  :value value
+                  :start start-id
+                  :end (.end argument)))))
+    (action enter-logical [state old-left short-mode position nullish-op branch-op]
+            [parent-terminated arena origin region rhs-result rhs-block join-result join-block
+             parameter-result parameter condition-value value test-result test operand rhs-on-true
+             branch-result branch condition-operand true-successor true-edge false-successor false-edge
+             short-edge short-argument]
+            (let* [parent-terminated (.terminated state) arena (.arena (.builder state))
+                  origin (.block state)
+                  region
+                    (load (p/index (.block-regions arena)
+                                   (cast i64 origin)))
+                  rhs-result
+                    (experiments.react-hir-frontend.ir-builder.add-block! (.builder state)
+                                        region)
+                  rhs-block
+                    ((output-role check-build) state
+                       rhs-result)
+                  join-result
+                    (experiments.react-hir-frontend.ir-builder.add-block! (.builder state)
+                                        region)
+                  join-block
+                    ((output-role check-build) state
+                       join-result)
+                  parameter-result
+                    (experiments.react-hir-frontend.ir-builder.add-block-param! (.builder state)
+                                              join-block)
+                  parameter
+                    ((output-role check-build) state
+                       parameter-result)
+                  condition-value
+                    (if (= short-mode 3)
+                        (let* [value (.value-count arena)
+                              test-result
+                                (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                                 origin
+                                                 nullish-op
+                                                 (cast u32 0)
+                                                 (cast u32 0)
+                                                 (.start old-left)
+                                                 (.end old-left)
+                                                 (cast u32 1))
+                              test
+                                ((output-role check-build) state
+                                   test-result)
+                              operand
+                                (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                      test
+                                                      (.value old-left))]
+                          ((output-role check-build) state
+                             operand)
+                          value)
+                        (.value old-left))
+                  rhs-on-true
+                    (or (= short-mode 1)
+                        (= short-mode 3))
+                  branch-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     origin
+                                     branch-op
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     (.start old-left)
+                                     position
+                                     (cast u32 0))
+                  branch
+                    ((output-role check-build) state
+                       branch-result)
+                  condition-operand
+                    (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                          branch
+                                          condition-value)
+                  true-successor
+                    (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state)
+                                            branch
+                                            (if rhs-on-true
+                                                rhs-block
+                                                join-block))
+                  true-edge
+                    ((output-role check-build) state
+                       true-successor)
+                  false-successor
+                    (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state)
+                                            branch
+                                            (if rhs-on-true
+                                                join-block
+                                                rhs-block))
+                  false-edge
+                    ((output-role check-build) state
+                       false-successor)
+                  short-edge (if rhs-on-true false-edge true-edge)
+                  short-argument
+                    (experiments.react-hir-frontend.ir-builder.add-successor-arg! (.builder state)
+                                                short-edge
+                                                (.value old-left))]
+              ((output-role check-build) state
+                 condition-operand)
+              ((output-role check-build) state short-argument)
+              (set! (.block state) rhs-block)
+              (experiments.react-hir-frontend.hir-output.LogicalContext :origin origin :terminated parent-terminated :join join-block :parameter parameter)))
+    (action finish-logical [state context old-left right immediate]
+      (do ((output-role emit-branch-arg) state (.block state) (.join context) (.value right))
+          (set! (.block state) (.join context))
+          ((output-role expression-result-type) :value (.parameter context)
+            :start (.start old-left) :end (.end right))))
+    (action leave-logical [state context completed]
+      (do (if (not completed)
+        (do (set! (.block state) (.origin context)) (set! (.terminated state) (.terminated context))) 0) 0))
+    (action binary-value
+            [state binary-op word-info-id operator-start-id
+             operator-end-id immediate-id old-left right]
+            [arena value operation op lhs rhs imm]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     binary-op
+                                     (if (> word-info-id 0)
+                                         operator-start-id
+                                         (cast u32 0))
+                                     (if (> word-info-id 0)
+                                         operator-end-id
+                                         (cast u32 0))
+                                     (.start old-left)
+                                     (.end right)
+                                     (cast u32 1))]
+              (let* [op
+                      ((output-role check-build) state
+                         operation)
+                    lhs
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value old-left))
+                    rhs
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value right))
+                    imm
+                      (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                 op
+                                                 immediate-id)]
+                ((output-role check-build) state lhs)
+                ((output-role check-build) state rhs)
+                ((output-role check-build) state imm)
+                ((output-role expression-result-type)
+                          :value value
+                          :start (.start old-left)
+                          :end (.end right)))))
+    (action conditional-view
+            [state]
+            (experiments.react-hir-frontend.conditional-output.HirView :builder (.builder state) :block (field state block)
+              :error (field state error) :offset (field state error-offset)
+              :builder-error (output-role builder-error)))
+    (action conditional-open
+            [view condition position]
+            (experiments.react-hir-frontend.conditional-output.hir-begin! view (.value condition) (.start condition) position))
+    (action conditional-alternate
+            [context consequent position]
+            (experiments.react-hir-frontend.conditional-output.hir-alternate! context (.value consequent)))
+    (action conditional-close
+            [context consequent alternate position]
+            [value]
+            (let* [value (experiments.react-hir-frontend.conditional-output.hir-finish! context (.value alternate) position)]
+              ((output-role expression-result-type)
+                :value value :start (.start context) :end (.end alternate))))
+    (action assignment-value [state kind left right immediate]
+      (output binary-value state kind 0 (cast u32 0) (cast u32 0) immediate left right))
+    (action statement-prepare [state] (do (output statement-boundary state) 0))
+    (action statement-append [state element] 0)
+    (action program-root
+            [function-name state grammar fallthrough-op]
+            [source source-size events event-count ir-builder parser-scratch
+             root-region-result root-region root-block-result root-block
+             root-scope-result root-scope lookup-valid lookup-hashes
+             lookup-bindings lookup-counts lookup-starts lookup-ends
+             label-starts label-ends label-break-targets label-continue-targets
+             label-function-scopes label-pending cache-index arena region
+             block-result block unreachable names-context names-registry]
+            (defn* function-name [(source (ptr u8))
+                                 (source-size i64)
+                                 (events (ptr u32))
+                                 (event-count i64)
+                                 (ir-builder (ptr experiments.react-hir-frontend.ir-builder.IrBuilder))
+                                 (parser-scratch (ptr (output-role parser-scratch-type)))]
+              (-> (output-role direct-result-type))
+              (let* [root-region-result
+                      (experiments.react-hir-frontend.ir-builder.add-region! ir-builder (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                    root-region
+                      ((output-role check-build-result-id) root-region-result)
+                    root-block-result
+                      (experiments.react-hir-frontend.ir-builder.add-block! ir-builder root-region)
+                    root-block
+                      ((output-role check-build-result-id) root-block-result)
+                    root-scope-result
+                      (experiments.react-hir-frontend.ir-builder.add-scope! ir-builder
+                                          (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)
+                                          (cast u32 0)
+                                          (cast u32 source-size))
+                    root-scope
+                      ((output-role check-build-result-id) root-scope-result)
+                    state (p/alloc-stack (output-role state-type))
+                    names-context (p/alloc-stack experiments.react-hir-frontend.name-values.Context)
+                    names-registry (p/alloc-stack experiments.parser-generator.name-scope.Registry)
+                    lookup-valid (p/alloc-stack (array u8 64))
+                    lookup-hashes (p/alloc-stack (array u64 64))
+                    lookup-bindings (p/alloc-stack (array u32 64))
+                    lookup-counts (p/alloc-stack (array u32 64))
+                    lookup-starts (p/alloc-stack (array u32 64))
+                    lookup-ends (p/alloc-stack (array u32 64))
+                    label-starts (p/alloc-stack (array u32 64))
+                    label-ends (p/alloc-stack (array u32 64))
+                    label-break-targets (p/alloc-stack (array u32 64))
+                    label-continue-targets (p/alloc-stack (array u32 64))
+                    label-function-scopes (p/alloc-stack (array u32 64))
+                    label-pending (p/alloc-stack (array u8 64))]
+                (let* [(mut cache-index) 0]
+                  (loop (if (>= (load cache-index) 64)
+                            (break)
+                            (do
+                              (store! (p/index lookup-valid (load cache-index))
+                                      (cast u8 0))
+                              (set! cache-index (+ (load cache-index) 1))))))
+                (store! state
+                        ((output-role state-type)
+                          :names names-context
+                          :source source
+                          :source-size source-size
+                          :events events
+                          :event-count event-count
+                          :event-index 0
+                          :builder ir-builder
+                          :scratch parser-scratch
+                          :lookup-valid (p/cast (ptr u8) lookup-valid)
+                          :lookup-hashes (p/cast (ptr u64) lookup-hashes)
+                          :lookup-bindings (p/cast (ptr u32) lookup-bindings)
+                          :lookup-counts (p/cast (ptr u32) lookup-counts)
+                          :lookup-starts (p/cast (ptr u32) lookup-starts)
+                          :lookup-ends (p/cast (ptr u32) lookup-ends)
+                          :lookup-capacity 64
+                          :label-starts (p/cast (ptr u32) label-starts)
+                          :label-ends (p/cast (ptr u32) label-ends)
+                          :label-break-targets
+                            (p/cast (ptr u32) label-break-targets)
+                          :label-continue-targets
+                            (p/cast (ptr u32) label-continue-targets)
+                          :label-function-scopes
+                            (p/cast (ptr u32) label-function-scopes)
+                          :label-pending (p/cast (ptr u8) label-pending)
+                          :label-count 0
+                          :label-capacity 64
+                          :block root-block
+                          :scope root-scope
+                          :function-scope root-scope
+                          :break-target (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)
+                          :continue-target (cast u32 experiments.react-hir-frontend.ir.INVALID-ID)
+                          :error
+                            (if (= (.error root-scope-result) experiments.react-hir-frontend.ir-builder.BUILD-OK)
+                                (output-role ok-error)
+                                (output-role builder-error))
+                          :error-offset (cast u32 0)
+                          :terminated false
+                          :ambient false
+                          :ambient-context false
+                          :in-conditional-extends false
+                          :cursor-event (cast u32 0)
+                          :cursor-position (cast u32 0)
+                          :cursor-byte (cast u8 0)
+                          :cursor-word-end (cast u32 0)
+                          :cursor-word-plain false))
+                (experiments.react-hir-frontend.name-values.initialize! names-context names-registry
+                  (slice::new [u8] source source-size))
+                ((output-role refresh-cursor) state)
+                grammar
+                (if (and (= (.error state) (output-role ok-error))
+                         (not (.terminated state)))
+                    (let* [unreachable
+                            (experiments.react-hir-frontend.ir-builder.add-op! ir-builder
+                                             (.block state)
+                                             fallthrough-op
+                                             (cast u32 0)
+                                             (cast u32 0)
+                                             (cast u32 source-size)
+                                             (cast u32 source-size)
+                                             (cast u32 0))]
+                      ((output-role check-build) state unreachable))
+                    0)
+                (if (and (= (.error state) (output-role ok-error))
+                         (!= (experiments.react-hir-frontend.ir-builder.finalize-membership! ir-builder)
+                             experiments.react-hir-frontend.ir-builder.BUILD-OK))
+                    (do
+                      ((output-role fail) state (output-role builder-error))
+                      0)
+                    0)
+                (experiments.react-hir-frontend.name-values.destroy! names-context)
+                ((output-role direct-result-type)
+                  :error (.error state)
+                  :error-offset (.error-offset state)
+                  :consumed-events (.event-index state)
+                  :root-region root-region
+                  :root-block root-block))))
+    (action statement-boundary
+            [state]
+            [arena region block-result block]
+            (if (.terminated state)
+                (let* [arena (.arena (.builder state))
+                      region
+                        (load (p/index (.block-regions arena)
+                                       (cast i64 (.block state))))
+                      block-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+                      block ((output-role check-build) state block-result)]
+                  (set! (.block state) block)
+                  (set! (.terminated state) false))
+                0))
+    
+    (action statement-result [state] 0)
+    (action enter-block [state start] [parent result scope]
+      (let* [parent (.scope state)
+            result (experiments.react-hir-frontend.ir-builder.add-scope! (.builder state) parent start start)
+            scope ((output-role check-build) state result)]
+        (if (= (.error state) (output-role ok-error)) (set! (.scope state) scope) 0)
+        (experiments.react-hir-frontend.hir-output.BlockContext :parent parent :scope scope)))
+    (action finish-block [state context start end]
+      ((output-role check-build) state
+        (experiments.react-hir-frontend.ir-builder.set-scope-end! (.builder state) (.scope context) end)))
+    (action leave-block [state context completed]
+      (do (set! (.scope state) (.parent context)) 0))
+    (action empty-statement
+            [state kind start end termination]
+            [operation]
+            (let* [operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start
+                                     end
+                                     (cast u32 0))]
+              ((output-role check-build) state operation)
+              termination))
+    (action value-statement
+            [state kind start end expression termination]
+            [operation op operand]
+            (let* [operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     kind
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start
+                                     end
+                                     (cast u32 0))]
+              (let* [op ((output-role check-build) state operation)
+                    operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value expression))]
+                ((output-role check-build) state operand)
+                termination)))
+    (action terminate [state] (set! (.terminated state) true))
+    ;; This query describes a parsed value's syntactic category. HIR derives
+    ;; it from a value definition; a tree backend reads its native node kind.
+    (action value-kind
+            [state expression]
+            [arena definition-kind definition-index]
+            (let* [arena (.arena (.builder state))]
+              (if (>= (.value expression) (.value-count arena))
+                  experiments.react-hir-frontend.ir.OP-INVALID
+                  (let* [definition-kind
+                          (load (p/index (.value-def-kinds arena)
+                                         (cast i64 (.value expression))))
+                        definition-index
+                          (load (p/index (.value-def-indices arena)
+                                         (cast i64 (.value expression))))]
+                    (if (and (= definition-kind (cast u8 experiments.react-hir-frontend.ir.DEF-OP-RESULT))
+                             (< definition-index (.op-count arena)))
+                        (load (p/index (.opcodes arena)
+                                       (cast i64 definition-index)))
+                        experiments.react-hir-frontend.ir.OP-INVALID)))))
+    (action attribute-property [state kind start end key-kind value]
+      (output named-property state kind (cast u32 start) (cast u32 end) value))
+    (action named-property
+            [state opcode name-start name-end property-value]
+            [arena value operation-result op operand]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     name-start
+                                     name-end
+                                     name-start
+                                     (.end property-value)
+                                     (cast u32 1))]
+              (let* [op ((output-role check-build) state operation-result)
+                    operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value property-value))]
+                ((output-role check-build) state operand)
+                ((output-role expression-result-type)
+                  :value value
+                  :start name-start
+                  :end (.end property-value)))))
+    (action computed-member
+            [state opcode input end-id property-id]
+            [arena value operation-result op object-operand property-operand]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     (.start input)
+                                     end-id
+                                     (cast u32 1))]
+              (let* [op ((output-role check-build) state operation-result)
+                    object-operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value input))
+                    property-operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                            op
+                                            (.value property-id))]
+                ((output-role check-build) state object-operand)
+                ((output-role check-build) state property-operand)
+                ((output-role expression-result-type)
+                  :value value
+                  :start (.start input)
+                  :end end-id))))
+    (action postfix-update
+            [state opcode input postfix-flag end operator]
+            [arena value operation op operand immediate]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     (.start input)
+                                     end
+                                     (cast u32 1))]
+              (let* [op ((output-role check-build) state operation)
+                    operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) op (.value input))
+                    immediate
+                      (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                 op
+                                                 (p/ior postfix-flag
+                                                        (p/ior (cast u64
+                                                                     operator)
+                                                               (p/ishl (cast u64
+                                                                             operator)
+                                                                       (cast u64
+                                                                             8)))))]
+                ((output-role check-build) state operand)
+                ((output-role check-build) state immediate)
+                ((output-role expression-result-type)
+                  :value value
+                  :start (.start input)
+                  :end end))))
+    (action postfix-marker
+            [state opcode input end]
+            [arena value operation op operand]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     opcode
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     (.start input)
+                                     end
+                                     (cast u32 1))]
+              (let* [op ((output-role check-build) state operation)
+                    operand
+                      (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) op (.value input))]
+                ((output-role check-build) state operand)
+                ((output-role expression-result-type)
+                  :value value
+                  :start (.start input)
+                  :end end))))
+
+    ;; The context identifier is an explicit binding supplied by the grammar
+    ;; compiler. HIR binds it to a scalar scratch mark. A native tree can bind
+    ;; the same identifier to its own direct child-list context instead.
+    
+    (action list-open [state] (.value-count (.scratch state)))
+    (action input-match-error [state code offset]
+            (do (if (= (.error state) (output-role ok-error))
+                    (do (set! (.error state) code)
+                        (set! (.error-offset state) (cast u32 offset))) 0) 0))
+    (action separated-list-push [state context element]
+            (output list-push state context (output expression-value element)))
+    (action separated-list-node [state kind start close width context]
+            (output list-node state kind start (+ close (cast u32 width)) context))
+    (action postfix-list-node [state kind special-kind special input close width context]
+            (if special
+                (output list-node state special-kind (output expression-start input)
+                  (+ close (cast u32 width)) context)
+                (output call-node state kind input (+ close (cast u32 width)) context)))
+    (action list-push
+            [state context value]
+            ((output-role push-scratch-value) state value))
+    (action list-node
+            [state kind start end context]
+            ((output-role emit-scratch-list-op) state kind start end context))
+    (action call-node
+            [state kind callee end context]
+            ((output-role emit-scratch-call-op) state kind callee end context))
+    (action list-count
+            [state context]
+            (- (.value-count (.scratch state)) context))
+
+    (action identifier-named?
+            [state expression name]
+            [arena definition]
+            (and (= (output value-kind state expression) experiments.react-hir-frontend.ir.OP-JS-IDENTIFIER)
+                 (let* [arena (.arena (.builder state))
+                       definition (load (p/index (.value-def-indices arena)
+                                          (cast i64 (.value expression))))]
+                   ((output-role span-equals) state
+                     (load (p/index (.op-name-starts arena) (cast i64 definition)))
+                     (load (p/index (.op-name-ends arena) (cast i64 definition)))
+                     name))))
+    (action named-member
+            [state special-opcode opcode input special-immediate name-start
+             name-end is-special-object private]
+            [arena value operation-result op operand end32]
+            (let* [end32 (cast u32 name-end)
+                  arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     (if is-special-object
+                                         special-opcode
+                                         opcode)
+                                     (if is-special-object
+                                         (cast u32 0)
+                                         name-start)
+                                     (if is-special-object
+                                         (cast u32 0)
+                                         end32)
+                                     (.start input)
+                                     end32
+                                     (cast u32 1))]
+              (let* [op ((output-role check-build) state operation-result)
+                    operand
+                      (if is-special-object
+                          (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                     op
+                                                     special-immediate)
+                          (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                op
+                                                (.value input)))]
+                ((output-role check-build) state operand)
+                ((output-role expression-result-type)
+                  :value value
+                  :start (.start input)
+                  :end end32))))
+    (action group-expression
+            [state unary-op group-op close-position value start]
+            [group-end arena grouped-opcode result operation op operand]
+            (let* [group-end (+ close-position (cast u32 1))
+                  grouped-opcode (output value-kind state value)]
+              (if (= grouped-opcode unary-op)
+                  (let* [arena (.arena (.builder state))
+                        result (.value-count arena)
+                        operation
+                          (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                           (.block state)
+                                           group-op
+                                           start
+                                           group-end
+                                           start
+                                           group-end
+                                           (cast u32 1))]
+                    (let* [op ((output-role check-build) state operation)
+                          operand
+                            (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state)
+                                                  op
+                                                  (.value value))]
+                      ((output-role check-build) state operand)
+                      ((output-role expression-result-type)
+                        :value result
+                        :start start
+                        :end group-end)))
+                  ((output-role expression-result-type)
+                    :value (.value value)
+                    :start start
+                    :end group-end))))
+    (action unary-expression
+            [state update-op unary-op update start argument operator]
+            [arena value operation-result op operand immediate]
+            (let* [arena (.arena (.builder state))
+                  value (.value-count arena)
+                  operation-result
+                    (experiments.react-hir-frontend.ir-builder.add-op! (.builder state)
+                                     (.block state)
+                                     (if update update-op unary-op)
+                                     (cast u32 0)
+                                     (cast u32 0)
+                                     start
+                                     (.end argument)
+                                     (cast u32 1))
+                  op ((output-role check-build) state operation-result)
+                  operand
+                    (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) op (.value argument))
+                  immediate
+                    (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                               op
+                                               (if update
+                                                   (p/ior (cast u64 operator)
+                                                          (p/ishl (cast u64
+                                                                        operator)
+                                                                  (cast u64 8)))
+                                                   (cast u64 operator)))]
+              ((output-role check-build) state operand)
+              ((output-role check-build) state immediate)
+              ((output-role expression-result-type)
+                :value value
+                :start start
+                :end (.end argument))))
+    (action branch-at [state block target position] [result op successor]
+      (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) block experiments.react-hir-frontend.ir.OP-BR
+              (cast u32 0) (cast u32 0) position position (cast u32 0))
+            op ((output-role check-build) state result)
+            successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) op target)]
+        ((output-role check-build) state successor) 0))
+    (action enter-if [state start condition branch-end]
+      [arena origin terminated region then-result then-block else-result else-block
+       branch-result branch operand then-successor else-successor]
+      (let* [arena (.arena (.builder state)) origin (.block state) terminated (.terminated state)
+            region (load (p/index (.block-regions arena) (cast i64 origin)))
+            then-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            then-block ((output-role check-build) state then-result)
+            else-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            else-block ((output-role check-build) state else-result)
+            branch-result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) origin experiments.react-hir-frontend.ir.OP-COND-BR
+              (cast u32 0) (cast u32 0) start branch-end (cast u32 0))
+            branch ((output-role check-build) state branch-result)
+            operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch (.value condition))
+            then-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch then-block)
+            else-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch else-block)]
+        ((output-role check-build) state operand)
+        ((output-role check-build) state then-successor)
+        ((output-role check-build) state else-successor)
+        (set! (.block state) then-block) (set! (.terminated state) false)
+        (experiments.react-hir-frontend.hir-output.IfContext :origin origin :terminated terminated :region region :alternate else-block)))
+    (action after-if-then [state context] [result]
+      (let* [result (experiments.react-hir-frontend.hir-output.IfConsequent :exit (.block state) :falls (not (.terminated state)))]
+        (set! (.block state) (.alternate context)) (set! (.terminated state) false)
+        result))
+    (action finish-if [state context consequent has-alternate start condition end continuation]
+      [else-exit else-falls join-result join-block]
+      (let* [else-exit (.block state) else-falls (not (.terminated state))]
+        (if (or (.falls consequent) else-falls)
+          (let* [join-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) (.region context))
+                join-block ((output-role check-build) state join-result)]
+            (if (.falls consequent)
+              (output branch-at state (.exit consequent) join-block continuation) 0)
+            (if else-falls (output branch-at state else-exit join-block continuation) 0)
+            (set! (.block state) join-block) (set! (.terminated state) false))
+          (set! (.terminated state) true)) 0))
+    (action leave-if [state context completed]
+      (do (if (not completed)
+            (do (set! (.block state) (.origin context))
+                (set! (.terminated state) (.terminated context))) 0) 0))
+    (action enter-while [state start header-position]
+      [arena origin region header-result header body-result body exit-result exit context]
+      (let* [arena (.arena (.builder state)) origin (.block state)
+            region (load (p/index (.block-regions arena) (cast i64 origin)))
+            header-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            header ((output-role check-build) state header-result)
+            body-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            body ((output-role check-build) state body-result)
+            exit-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            exit ((output-role check-build) state exit-result)
+            context (experiments.react-hir-frontend.hir-output.WhileContext :origin origin :terminated (.terminated state)
+              :parent-break (.break-target state) :parent-continue (.continue-target state)
+              :header header :body body :exit exit)]
+        (output branch-at state origin header header-position)
+        (set! (.block state) header) (set! (.terminated state) false)
+        context))
+    (action while-condition [state context start condition branch-end]
+      [result branch operand body-successor exit-successor]
+      (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) experiments.react-hir-frontend.ir.OP-COND-BR
+              (cast u32 0) (cast u32 0) start branch-end (cast u32 0))
+            branch ((output-role check-build) state result)
+            operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch (.value condition))
+            body-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.body context))
+            exit-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.exit context))]
+        ((output-role check-build) state operand)
+        ((output-role check-build) state body-successor)
+        ((output-role check-build) state exit-successor)
+        (set! (.break-target state) (.exit context))
+        (set! (.continue-target state) (.header context))
+        ((output-role publish-loop-labels) state (.header context))
+        (set! (.block state) (.body context)) (set! (.terminated state) false) 0))
+    (action finish-while [state context start condition end continuation]
+      (do (if (not (.terminated state))
+            (output branch-at state (.block state) (.header context) continuation) 0)
+          (set! (.block state) (.exit context)) (set! (.terminated state) false) 0))
+    (action leave-while [state context completed]
+      (do (set! (.break-target state) (.parent-break context))
+          (set! (.continue-target state) (.parent-continue context))
+          (if (not completed)
+            (do (set! (.block state) (.origin context))
+                (set! (.terminated state) (.terminated context))) 0) 0))
+    (action enter-do-while [state start header-position]
+      [arena origin region body-result body header-result header exit-result exit context]
+      (let* [arena (.arena (.builder state)) origin (.block state)
+            region (load (p/index (.block-regions arena) (cast i64 origin)))
+            body-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            body ((output-role check-build) state body-result)
+            header-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            header ((output-role check-build) state header-result)
+            exit-result (experiments.react-hir-frontend.ir-builder.add-block! (.builder state) region)
+            exit ((output-role check-build) state exit-result)
+            context (experiments.react-hir-frontend.hir-output.WhileContext :origin origin :terminated (.terminated state)
+              :parent-break (.break-target state) :parent-continue (.continue-target state)
+              :header header :body body :exit exit)]
+        (output branch-at state origin body header-position)
+        (set! (.break-target state) exit) (set! (.continue-target state) header)
+        ((output-role publish-loop-labels) state header)
+        (set! (.block state) body) (set! (.terminated state) false) context))
+    (action after-do-while-body [state context continuation]
+      (do (if (not (.terminated state))
+            (output branch-at state (.block state) (.header context) continuation) 0)
+          (set! (.break-target state) (.parent-break context))
+          (set! (.continue-target state) (.parent-continue context))
+          (set! (.block state) (.header context)) (set! (.terminated state) false) 0))
+    (action finish-do-while [state context start body condition end branch-end]
+      [result branch operand body-successor exit-successor]
+      (let* [result (experiments.react-hir-frontend.ir-builder.add-op! (.builder state) (.block state) experiments.react-hir-frontend.ir.OP-COND-BR
+              (cast u32 0) (cast u32 0) start branch-end (cast u32 0))
+            branch ((output-role check-build) state result)
+            operand (experiments.react-hir-frontend.ir-builder.add-operand! (.builder state) branch (.value condition))
+            body-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.body context))
+            exit-successor (experiments.react-hir-frontend.ir-builder.add-successor! (.builder state) branch (.exit context))]
+        ((output-role check-build) state operand)
+        ((output-role check-build) state body-successor)
+        ((output-role check-build) state exit-successor)
+        (set! (.block state) (.exit context)) (set! (.terminated state) false) 0))
+    (action type-predicate-parameter?
+            [state parameter reference-op keyword-op this]
+            [arena in-range definition opcode]
+            (let* [arena (.arena (.builder state))
+                  in-range (< (.value parameter) (.value-count arena))
+                  definition
+                    (if in-range
+                        (load (p/index (.value-def-indices arena)
+                                       (cast i64 (.value parameter))))
+                        (cast u32 experiments.react-hir-frontend.ir.INVALID-ID))
+                  opcode
+                    (if (and in-range (< definition (.op-count arena)))
+                        (load (p/index (.opcodes arena) (cast i64 definition)))
+                        (cast u16 0))]
+              (and in-range
+                   (or (and (= opcode (cast u16 reference-op))
+                            (= (load (p/index (.op-operand-counts arena)
+                                              (cast i64 definition)))
+                               (cast u32 0)))
+                       (and (= opcode (cast u16 keyword-op))
+                            this)))))
+    (action leading-type-list
+            [state expression]
+            [arena definition]
+            (if (= (.error state) (output-role ok-error))
+                (let* [arena (.arena (.builder state))
+                      definition
+                        (load (p/index (.value-def-indices arena)
+                                       (cast i64 (.value expression))))]
+                  ((output-role check-build) state
+                     (experiments.react-hir-frontend.ir-builder.set-op-immediate! (.builder state)
+                                                definition
+                                                (cast u64
+                                                      experiments.react-hir-frontend.ir.TYPE-LIST-LEADING-SEPARATOR))))
+                0))])
+
+(defn* lower [(roles Code) (code Code)] (-> Code)
+  (output/specialize-output (actions) roles code))

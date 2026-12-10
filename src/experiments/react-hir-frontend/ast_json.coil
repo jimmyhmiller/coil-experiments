@@ -1,0 +1,1638 @@
+(module experiments.react-hir-frontend.ast-json)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.ast" :as ast)
+(import "experiments.react-hir-frontend.ir" :as ir)
+
+(extern snprintf [(ptr i8) i64 (ptr i8) ...] (-> i32))
+
+;; Serialization is a separate consumer of the native syntax arena. Parsing
+;; never invokes it. Every write is capacity checked, including number output.
+(defstruct Writer
+  [(output (ptr u8))
+   (capacity i64)
+   (count i64)
+   (error i64)
+   (source (ptr u8))
+   (arena (ptr ast/Arena))
+   (depth i64)])
+
+(defn byte! :inline (Always) [(w (ptr Writer)) (b u8)] (-> i64)
+  (if (< (.count w) (.capacity w))
+      (do
+        (store! (p/index (.output w) (.count w)) b)
+        (set! (.count w) (+ (.count w) 1)))
+      (set! (.error w) ast/CAPACITY))
+  0)
+
+(defn text! [(w (ptr Writer)) (s (slice u8))] (-> i64)
+  (let [(mut i) 0]
+    (loop (if (>= (load i) (len s))
+              (break)
+              (do (byte! w (get s (load i))) (set! i (+ (load i) 1))))))
+  0)
+
+(defn hex! [(w (ptr Writer)) (n u32)] (-> i64)
+  (text! w "\\u")
+  (let [digits "0123456789abcdef"
+        (mut shift) 12]
+    (loop (if (< (load shift) 0)
+              (break)
+              (do
+                (byte! w
+                       (get digits
+                            (cast i64
+                                  (p/iand (p/ishr n (cast u32 (load shift)))
+                                          (cast u32 15)))))
+                (set! shift (- (load shift) 4))))))
+  0)
+
+(defn string! [(w (ptr Writer)) (source (ptr u8)) (start u32) (end u32)]
+  (-> i64)
+  (byte! w (cast u8 34))
+  (let [(mut i) start]
+    (loop (if (>= (load i) end)
+              (break)
+              (let [b (load (p/index source (cast i64 (load i))))]
+                (cond (or (= b (cast u8 34)) (= b (cast u8 92)))
+                        (do (byte! w (cast u8 92)) (byte! w b))
+                      (< b (cast u8 32)) (hex! w (cast u32 b))
+                      (and (= b (cast u8 237))
+                           (< (+ (load i) (cast u32 2)) end)
+                           (>= (load (p/index source (+ (cast i64 (load i)) 1)))
+                               (cast u8 160)))
+                        (let [b1
+                                (load (p/index source (+ (cast i64 (load i)) 1)))
+                              b2
+                                (load (p/index source (+ (cast i64 (load i)) 2)))]
+                          (hex! w
+                                (p/ior (p/ishl (cast u32
+                                                     (p/iand b (cast u8 15)))
+                                               (cast u32 12))
+                                       (p/ior (p/ishl (cast u32
+                                                            (p/iand b1
+                                                                    (cast u8 63)))
+                                                      (cast u32 6))
+                                              (cast u32
+                                                    (p/iand b2 (cast u8 63))))))
+                          (set! i (+ (load i) (cast u32 2))))
+                      :else (byte! w b))
+                (set! i (+ (load i) (cast u32 1)))))))
+  (byte! w (cast u8 34))
+  0)
+
+(defn quoted! [(w (ptr Writer)) (s (slice u8))] (-> i64)
+  (string! w (data s) (cast u32 0) (cast u32 (len s))))
+
+(defn key! [(w (ptr Writer)) (s (slice u8))] (-> i64)
+  (byte! w (cast u8 44))
+  (quoted! w s)
+  (byte! w (cast u8 58))
+  0)
+
+(defn boolean! [(w (ptr Writer)) (s (slice u8)) (b bool)] (-> i64)
+  (key! w s)
+  (text! w (if b "true" "false")))
+
+(defn named! [(w (ptr Writer)) (s (slice u8)) (value (slice u8))] (-> i64)
+  (key! w s)
+  (quoted! w value))
+
+(defn buffer! [(w (ptr Writer)) (buffer (ptr u8)) (count i64)] (-> i64)
+  (let [(mut i) 0]
+    (loop (if (>= (load i) count)
+              (break)
+              (do
+                (byte! w (load (p/index buffer (load i))))
+                (set! i (+ (load i) 1))))))
+  0)
+
+(defn integer! [(w (ptr Writer)) (n u32)] (-> i64)
+  (let [buffer (p/alloc-stack (array u8 32))
+        count (snprintf (p/cast (ptr i8) buffer) 32 c"%u" n)]
+    (buffer! w (p/cast (ptr u8) buffer) (cast i64 count))))
+
+(defn number! [(w (ptr Writer)) (n f64)] (-> i64)
+  (if (or (!= n n) (> n 1.7976931348623157e308) (< n -1.7976931348623157e308))
+      (text! w "null")
+      (let [buffer (p/alloc-stack (array u8 64))
+            count (snprintf (p/cast (ptr i8) buffer) 64 c"%.17g" n)]
+        (buffer! w (p/cast (ptr u8) buffer) (cast i64 count)))))
+
+(defn decoded! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (if (!= (p/iand (.flags n) ast/INVALID-COOKED) (cast u16 0))
+      (text! w "null")
+      (string! w
+               (if (!= (p/iand (.flags n) ast/DECODED) (cast u16 0))
+                   (.text (.arena w))
+                   (.source w))
+               (ast/a n)
+               (ast/b n))))
+
+(defn node! [(w (ptr Writer)) (id u32)] (-> i64)
+  (if (or (= id ast/NONE) (!= (.error w) ast/OK))
+      (text! w "null")
+      (if (or (>= id (cast u32 (.count (.arena w)))) (> (.depth w) 1024))
+          (do (set! (.error w) 7) 0)
+          (let [n (ast/node (.arena w) id)]
+            (set! (.depth w) (+ (.depth w) 1))
+            (if (and (= (.kind n) ir/OP-TS-MODULE-REFERENCE)
+                     (= (ast/attribute n) (cast u64 0)))
+                (node! w (ast/a n))
+                (if (= (.kind n) ir/OP-TS-PARENTHESIZED-TYPE)
+                    (node! w (.first n))
+                    (if (= (.kind n) ir/OP-JS-ELISION)
+                        (text! w "null")
+                        (if (= (.kind n) ir/OP-JS-GROUP)
+                            (node! w (ast/a n))
+                            (do
+                              (text! w "{\"type\":")
+                              (body! w n)
+                              (byte! w (cast u8 125)))))))
+            (set! (.depth w) (- (.depth w) 1))
+            0))))
+
+(defn child! [(w (ptr Writer)) (key (slice u8)) (id u32)] (-> i64)
+  (key! w key)
+  (node! w id))
+
+(defn optional! [(w (ptr Writer)) (key (slice u8)) (id u32)] (-> i64)
+  (if (!= id ast/NONE) (child! w key id) 0))
+
+(defn list! [(w (ptr Writer)) (head u32)] (-> i64)
+  (byte! w (cast u8 91))
+  (let [(mut current) head
+        (mut first) true
+        (mut seen) 0]
+    (loop (if (or (= (load current) ast/NONE) (!= (.error w) ast/OK))
+              (break)
+              (if (or (>= (load current) (cast u32 (.count (.arena w))))
+                      (>= (load seen) (.count (.arena w))))
+                  (do (set! (.error w) 7) (break))
+                  (do
+                    (if (load first)
+                        (store! first false)
+                        (byte! w (cast u8 44)))
+                    (node! w (load current))
+                    (store! current
+                            (.next (ast/node (.arena w) (load current))))
+                    (set! seen (+ (load seen) 1)))))))
+  (byte! w (cast u8 93))
+  0)
+
+(defn children! [(w (ptr Writer)) (key (slice u8)) (head u32)] (-> i64)
+  (key! w key)
+  (list! w head))
+
+(defn nth [(w (ptr Writer)) (n (ptr ast/Node)) (index i64)] (-> u32)
+  (let [(mut id) (.first n)
+        (mut i) 0]
+    (loop (if (or (= (load id) ast/NONE) (>= (load i) index))
+              (break)
+              (do
+                (store! id (.next (ast/node (.arena w) (load id))))
+                (set! i (+ (load i) 1)))))
+    (load id)))
+
+(defn flag [(n (ptr ast/Node)) (mask u64)] (-> bool)
+  (!= (p/iand (ast/attribute n) mask) (cast u64 0)))
+
+(defn operator! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (key! w "operator")
+  (if (and (= (.kind n) ir/OP-JS-BINARY) (!= (.c n) ast/NONE))
+      (string! w (.source w) (.c n) (ast/d n))
+      (do
+        (byte! w (cast u8 34))
+        (let [(mut value) (p/iand (ast/attribute n) (cast u64 4294967295))]
+          (loop (if (= (load value) (cast u64 0))
+                    (break)
+                    (do
+                      (byte! w (cast u8 (p/iand (load value) (cast u64 255))))
+                      (store! value (p/ishr (load value) (cast u64 8)))))))
+        (byte! w (cast u8 34))))
+  0)
+
+(defn annotation! [(w (ptr Writer)) (key (slice u8)) (id u32)] (-> i64)
+  (optional! w key id))
+
+;; Binding nodes own their operand list independently of parameter decorators.
+;; Identifier payloads hold text; composite binding payloads hold decorations.
+(defn binding-metadata! [(w (ptr Writer)) (n (ptr ast/Node)) (decorators u32)] (-> i64)
+  (boolean! w "optional" (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+  (annotation! w "typeAnnotation" (.c n))
+  (children! w "decorators" decorators)
+  0)
+
+(defn spelling? [(w (ptr Writer)) (n (ptr ast/Node)) (s (slice u8))] (-> bool)
+  (let [(mut i) 0
+        (mut same) (= (- (ast/b n) (ast/a n)) (cast u32 (len s)))]
+    (loop (if (or (not (load same)) (>= (load i) (len s)))
+              (break)
+              (do
+                (if (!= (get s (load i))
+                        (load (p/index (if (!= (p/iand (.flags n) ast/DECODED)
+                                               (cast u16 0))
+                                           (.text (.arena w))
+                                           (.source w))
+                                       (+ (cast i64 (ast/a n)) (load i)))))
+                    (store! same false)
+                    0)
+                (set! i (+ (load i) 1)))))
+    (load same)))
+
+(defn entity! [(w (ptr Writer)) (id u32)] (-> i64)
+  (if (= id ast/NONE)
+      (text! w "null")
+      (let [n (ast/node (.arena w) id)]
+        (if (= (.kind n) ir/OP-TS-TYPE-REFERENCE)
+            (entity! w (ast/a n))
+            (node! w id)))))
+
+(defn type-annotation! [(w (ptr Writer)) (key (slice u8)) (id u32)] (-> i64)
+  (if (!= id ast/NONE)
+      (do
+        (key! w key)
+        (text! w "{\"type\":\"TSTypeAnnotation\",\"typeAnnotation\":")
+        (node! w id)
+        (byte! w (cast u8 125)))
+      0)
+  0)
+
+(defn class-flags! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (let [parameter (= (.kind n) ir/OP-TS-PARAMETER-PROPERTY)
+        method (= (.kind n) ir/OP-JS-CLASS-METHOD)
+        index (= (.kind n) ir/OP-TS-CLASS-INDEX-SIGNATURE)]
+    (do
+      (boolean! w "static" (flag n (cast u64 1)))
+      (if (and (not index) (not parameter))
+          (boolean! w
+                    "computed"
+                    (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+          0))
+    (if (not method) (boolean! w "readonly" (flag n (cast u64 16))) 0)
+    (if (not index) (boolean! w "override" (flag n (cast u64 64))) 0)
+    (if (and (not method) (not parameter) (not index))
+        (do
+          (boolean! w "declare" (flag n (cast u64 128)))
+          (boolean! w "definite" (flag n (cast u64 32768))))
+        0)
+    (if (and (not parameter) (not index))
+        (boolean! w "optional" (flag n (cast u64 16384)))
+        0)
+    (if (or (flag n (cast u64 2)) (flag n (cast u64 4)) (flag n (cast u64 8)))
+        (named! w
+                "accessibility"
+                (cond (flag n (cast u64 2)) "public"
+                      (flag n (cast u64 4)) "private"
+                      :else "protected"))
+        0))
+  0)
+
+(defn module-body! [(w (ptr Writer)) (id u32)] (-> i64)
+  (if (= id ast/NONE)
+      (text! w "null")
+      (let [n (ast/node (.arena w) id)]
+        (if (= (.kind n) ast/BLOCK)
+            (do
+              (text! w "{\"type\":\"TSModuleBlock\"")
+              (children! w "body" (.first n))
+              (byte! w (cast u8 125)))
+            (node! w id)))))
+
+(defn module-specifiers! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (let [count (cast i64 (p/ishr (ast/attribute n) (cast u64 8)))
+        (mut cursor) (.first n)
+        (mut index) 0]
+    (if (and (= (.kind n) ir/OP-JS-EXPORT-DECLARATION) (flag n (cast u64 2)))
+        (if (> count 0)
+            (child! w "exported" (ast/b (ast/node (.arena w) (load cursor))))
+            (child! w "exported" ast/NONE))
+        (do (key! w "specifiers") (byte! w (cast u8 91))))
+    (loop (if (or (>= (load index) count) (= (load cursor) ast/NONE))
+              (break)
+              (do
+                (if (> (load index) 0) (byte! w (cast u8 44)) 0)
+                (if (not (and (= (.kind n) ir/OP-JS-EXPORT-DECLARATION)
+                              (flag n (cast u64 2))))
+                    (node! w (load cursor))
+                    0)
+                (store! cursor (.next (ast/node (.arena w) (load cursor))))
+                (set! index (+ (load index) 1)))))
+    (if (not (and (= (.kind n) ir/OP-JS-EXPORT-DECLARATION)
+                  (flag n (cast u64 2))))
+        (byte! w (cast u8 93))
+        0)
+    (child! w "source" (load cursor))
+    (if (!= (load cursor) ast/NONE)
+        (let [attributes (.next (ast/node (.arena w) (load cursor)))]
+          (if (!= attributes ast/NONE)
+              (children! w
+                         "attributes"
+                         (.first (ast/node (.arena w) attributes)))
+              (text! w ",\"attributes\":[]")))
+        (text! w ",\"attributes\":[]")))
+  0)
+
+(defn heritage-entity! [(w (ptr Writer)) (id u32)] (-> i64)
+  (let [n (ast/node (.arena w) id)]
+    (cond (= (.kind n) ir/OP-TS-TYPE-REFERENCE) (heritage-entity! w (ast/a n))
+          (= (.kind n) ir/OP-TS-QUALIFIED-TYPE)
+            (do
+              (text! w "{\"type\":\"MemberExpression\"")
+              (key! w "object")
+              (heritage-entity! w
+                                (if (!= (ast/b n) ast/NONE)
+                                    (ast/b n)
+                                    (.first n)))
+              (child! w "property" (ast/a n))
+              (boolean! w "computed" false)
+              (boolean! w "optional" false)
+              (byte! w (cast u8 125)))
+          :else (node! w id)))
+  0)
+
+(defn type-list! [(w (ptr Writer)) (head u32) (kind (slice u8))] (-> i64)
+  (byte! w (cast u8 91))
+  (let [(mut cursor) head
+        (mut first) true]
+    (loop (if (or (= (load cursor) ast/NONE) (!= (.error w) ast/OK))
+              (break)
+              (let [n (ast/node (.arena w) (load cursor))]
+                (if (load first) (store! first false) (byte! w (cast u8 44)))
+                (text! w "{\"type\":")
+                (quoted! w kind)
+                (key! w "expression")
+                (heritage-entity! w (load cursor))
+                (optional! w "typeArguments" (nth w n 1))
+                (byte! w (cast u8 125))
+                (store! cursor (.next n))))))
+  (byte! w (cast u8 93))
+  0)
+
+(defn callable-parts! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (let [(mut cursor) (.first n)
+        (mut first) true]
+    (if (flag n (cast u64 8))
+        (store! cursor (.next (ast/node (.arena w) (load cursor))))
+        0)
+    (if (flag n (cast u64 1))
+        (do
+          (child! w "typeParameters" (load cursor))
+          (store! cursor (.next (ast/node (.arena w) (load cursor)))))
+        0)
+    (key! w "params")
+    (byte! w (cast u8 91))
+    (loop (if (or (= (load cursor) ast/NONE)
+                  (!= (.kind (ast/node (.arena w) (load cursor)))
+                      ir/OP-TS-FUNCTION-TYPE-PARAMETER))
+              (break)
+              (do
+                (if (load first) (store! first false) (byte! w (cast u8 44)))
+                (node! w (load cursor))
+                (store! cursor (.next (ast/node (.arena w) (load cursor)))))))
+    (byte! w (cast u8 93))
+    (if (flag n (cast u64 64))
+        (type-annotation! w "returnType" (load cursor))
+        0))
+  0)
+
+(defn parameter-core! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (if (flag n (cast u64 8))
+      (node! w (ast/a n))
+      (do
+        (text! w "{\"type\":\"Identifier\"")
+        (key! w "name")
+        (decoded! w (ast/node (.arena w) (ast/a n)))
+        (boolean! w "optional" (flag n (cast u64 1)))
+        (text! w ",\"decorators\":[]}")))
+  0)
+
+(defn interface! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (quoted! w "TSInterfaceDeclaration")
+  (child! w "id" (ast/a n))
+  (let [(mut index) 0]
+    (if (flag n (cast u64 1))
+        (do (child! w "typeParameters" (nth w n 0)) (set! index 1))
+        0)
+    (if (flag n (cast u64 2))
+        (do
+          (key! w "extends")
+          (type-list! w
+                      (.first (ast/node (.arena w) (nth w n (load index))))
+                      "TSInterfaceHeritage")
+          (set! index (+ (load index) 1)))
+        (text! w ",\"extends\":[]"))
+    (let [body (ast/node (.arena w) (nth w n (load index)))]
+      (key! w "body")
+      (text! w "{\"type\":\"TSInterfaceBody\"")
+      (children! w "body" (.first body))
+      (byte! w (cast u8 125))))
+  (boolean! w "declare" (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+  0)
+
+(defn mapped-modifier! [(w (ptr Writer)) (key (slice u8)) (mode u64)] (-> i64)
+  (if (= mode (cast u64 1))
+      (boolean! w key true)
+      (if (> mode (cast u64 1))
+          (named! w key (if (= mode (cast u64 2)) "+" "-"))
+          (if (= key "optional") (boolean! w key false) 0)))
+  0)
+
+(defn body! [(w (ptr Writer)) (n (ptr ast/Node))] (-> i64)
+  (cond (= (.kind n) ir/OP-TS-TYPE)
+          (do
+            (quoted! w "TSTypeAnnotation")
+            (child! w "typeAnnotation" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-KEYWORD-TYPE)
+          (quoted! w
+                   (cond (spelling? w n "any") "TSAnyKeyword"
+                         (spelling? w n "unknown") "TSUnknownKeyword"
+                         (spelling? w n "number") "TSNumberKeyword"
+                         (spelling? w n "object") "TSObjectKeyword"
+                         (spelling? w n "boolean") "TSBooleanKeyword"
+                         (spelling? w n "bigint") "TSBigIntKeyword"
+                         (spelling? w n "string") "TSStringKeyword"
+                         (spelling? w n "symbol") "TSSymbolKeyword"
+                         (spelling? w n "void") "TSVoidKeyword"
+                         (spelling? w n "undefined") "TSUndefinedKeyword"
+                         (spelling? w n "null") "TSNullKeyword"
+                         (spelling? w n "never") "TSNeverKeyword"
+                         (spelling? w n "intrinsic") "TSIntrinsicKeyword"
+                         (spelling? w n "this") "TSThisType"
+                         :else "TSUnknownKeyword"))
+        (= (.kind n) ast/PROGRAM)
+          (do
+            (quoted! w "Program")
+            (children! w "body" (.first n))
+            (named! w "sourceType" "module")
+            0)
+        (= (.kind n) ast/BLOCK)
+          (do (quoted! w "BlockStatement") (children! w "body" (.first n)) 0)
+        (= (.kind n) ast/EMPTY) (do (quoted! w "EmptyStatement") 0)
+        (= (.kind n) ir/OP-JS-IDENTIFIER)
+          (do
+            (quoted! w "Identifier")
+            (key! w "name")
+            (decoded! w n)
+            (boolean! w
+                      "optional"
+                      (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+            (annotation! w "typeAnnotation" (.c n))
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-NUMBER)
+          (do
+            (quoted! w "Literal")
+            (key! w "value")
+            (number! w (ast/number n))
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-JS-STRING)
+          (do
+            (quoted! w "Literal")
+            (key! w "value")
+            (decoded! w n)
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-JS-BOOLEAN)
+          (do
+            (quoted! w "Literal")
+            (boolean! w "value" (!= (ast/attribute n) (cast u64 0)))
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-JS-NULL)
+          (do
+            (quoted! w "Literal")
+            (text! w ",\"value\":null,\"raw\":\"null\"")
+            0)
+        (= (.kind n) ir/OP-JS-THIS) (do (quoted! w "ThisExpression") 0)
+        (= (.kind n) ir/OP-JS-SUPER) (do (quoted! w "Super") 0)
+        (= (.kind n) ir/OP-JS-EXPRESSION)
+          (do
+            (quoted! w "ExpressionStatement")
+            (child! w "expression" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-RETURN)
+          (do (quoted! w "ReturnStatement") (child! w "argument" (ast/a n)) 0)
+        (= (.kind n) ir/OP-THROW)
+          (do (quoted! w "ThrowStatement") (child! w "argument" (ast/a n)) 0)
+        (= (.kind n) ir/OP-JS-DEBUGGER) (do (quoted! w "DebuggerStatement") 0)
+        (= (.kind n) ast/VARIABLE-DECLARATION)
+          (do
+            (quoted! w "VariableDeclaration")
+            (children! w "declarations" (.first n))
+            (named! w
+                    "kind"
+                    (cond (= (ast/attribute n) (cast u64 1)) "const"
+                          (= (ast/attribute n) (cast u64 2)) "let"
+                          (= (ast/attribute n) (cast u64 3)) "var"
+                          (= (ast/attribute n) (cast u64 4)) "using"
+                          :else "await using"))
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ast/VARIABLE-DECLARATOR)
+          (do
+            (quoted! w "VariableDeclarator")
+            (child! w "id" (ast/a n))
+            (child! w "init" (ast/b n))
+            (boolean! w "definite" false)
+            0)
+        (= (.kind n) ast/FUNCTION-DECLARATION)
+          (do
+            (quoted! w
+                     (if (!= (p/iand (.flags n) (cast u16 4)) (cast u16 0))
+                         "TSDeclareFunction"
+                         "FunctionDeclaration"))
+            (child! w "id" (ast/a n))
+            (optional! w "body" (ast/b n))
+            (children! w "params" (.first n))
+            (optional! w "typeParameters" (.c n))
+            (annotation! w "returnType" (ast/d n))
+            (boolean! w
+                      "async"
+                      (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+            (boolean! w
+                      "generator"
+                      (!= (p/iand (.flags n) (cast u16 2)) (cast u16 0)))
+            (boolean! w "expression" false)
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ast/FUNCTION-EXPRESSION)
+          (do
+            (quoted! w
+                     (if (!= (p/iand (.flags n) (cast u16 4)) (cast u16 0))
+                         "TSEmptyBodyFunctionExpression"
+                         "FunctionExpression"))
+            (child! w "id" (ast/a n))
+            (child! w "body" (ast/b n))
+            (children! w "params" (.first n))
+            (optional! w "typeParameters" (.c n))
+            (annotation! w "returnType" (ast/d n))
+            (boolean! w
+                      "async"
+                      (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+            (boolean! w
+                      "generator"
+                      (!= (p/iand (.flags n) (cast u16 2)) (cast u16 0)))
+            (boolean! w "expression" false)
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ir/OP-JS-ARROW)
+          (do
+            (quoted! w "ArrowFunctionExpression")
+            (child! w "id" (ast/a n))
+            (child! w "body" (ast/b n))
+            (children! w "params" (.first n))
+            (optional! w "typeParameters" (.c n))
+            (annotation! w "returnType" (ast/d n))
+            (boolean! w "async" false)
+            (boolean! w "generator" false)
+            (boolean! w
+                      "expression"
+                      (and (!= (ast/b n) ast/NONE)
+                           (!= (.kind (ast/node (.arena w) (ast/b n)))
+                               ast/BLOCK)))
+            0)
+        (= (.kind n) ir/OP-JS-ASYNC-ARROW)
+          (do
+            (quoted! w "ArrowFunctionExpression")
+            (child! w "id" (ast/a n))
+            (child! w "body" (ast/b n))
+            (children! w "params" (.first n))
+            (optional! w "typeParameters" (.c n))
+            (annotation! w "returnType" (ast/d n))
+            (boolean! w "async" true)
+            (boolean! w "generator" false)
+            (boolean! w
+                      "expression"
+                      (and (!= (ast/b n) ast/NONE)
+                           (!= (.kind (ast/node (.arena w) (ast/b n)))
+                               ast/BLOCK)))
+            0)
+        (= (.kind n) ir/OP-JS-BINARY)
+          (do
+            (quoted! w "BinaryExpression")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (operator! w n)
+            0)
+        (= (.kind n) ast/LOGICAL)
+          (do
+            (quoted! w "LogicalExpression")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (operator! w n)
+            0)
+        (= (.kind n) ir/OP-JS-ASSIGN)
+          (do
+            (quoted! w "AssignmentExpression")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (operator! w n)
+            0)
+        (= (.kind n) ir/OP-JS-UNARY)
+          (do
+            (quoted! w "UnaryExpression")
+            (child! w "argument" (ast/a n))
+            (operator! w n)
+            (boolean! w "prefix" true)
+            0)
+        (= (.kind n) ir/OP-JS-UPDATE)
+          (do
+            (quoted! w "UpdateExpression")
+            (child! w "argument" (ast/a n))
+            (operator! w n)
+            (boolean! w
+                      "prefix"
+                      (= (p/iand (ast/attribute n) ir/UPDATE-POSTFIX-FLAG)
+                         (cast u64 0)))
+            0)
+        (= (.kind n) ast/CONDITIONAL)
+          (do
+            (quoted! w "ConditionalExpression")
+            (child! w "test" (ast/a n))
+            (child! w "consequent" (ast/b n))
+            (child! w "alternate" (.c n))
+            0)
+        (= (.kind n) ast/IF)
+          (do
+            (quoted! w "IfStatement")
+            (child! w "test" (ast/a n))
+            (child! w "consequent" (ast/b n))
+            (child! w "alternate" (.c n))
+            0)
+        (= (.kind n) ast/WHILE)
+          (do
+            (quoted! w "WhileStatement")
+            (child! w "test" (ast/a n))
+            (child! w "body" (ast/b n))
+            0)
+        (= (.kind n) ast/DO-WHILE)
+          (do
+            (quoted! w "DoWhileStatement")
+            (child! w "body" (ast/a n))
+            (child! w "test" (ast/b n))
+            0)
+        (= (.kind n) ast/FOR)
+          (do
+            (quoted! w "ForStatement")
+            (child! w "init" (ast/a n))
+            (child! w "test" (ast/b n))
+            (child! w "update" (.c n))
+            (child! w "body" (ast/d n))
+            0)
+        (= (.kind n) ast/FOR-IN)
+          (do
+            (quoted! w "ForInStatement")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (child! w "body" (.c n))
+            0)
+        (= (.kind n) ast/FOR-OF)
+          (do
+            (quoted! w "ForOfStatement")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (child! w "body" (.c n))
+            (boolean! w
+                      "await"
+                      (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+            0)
+        (= (.kind n) ast/BREAK)
+          (do (quoted! w "BreakStatement") (child! w "label" (ast/a n)) 0)
+        (= (.kind n) ast/CONTINUE)
+          (do (quoted! w "ContinueStatement") (child! w "label" (ast/a n)) 0)
+        (= (.kind n) ast/LABELED)
+          (do
+            (quoted! w "LabeledStatement")
+            (child! w "label" (ast/a n))
+            (child! w "body" (ast/b n))
+            0)
+        (= (.kind n) ast/SWITCH)
+          (do
+            (quoted! w "SwitchStatement")
+            (child! w "discriminant" (ast/a n))
+            (children! w "cases" (.first n))
+            0)
+        (= (.kind n) ast/SWITCH-CASE)
+          (do
+            (quoted! w "SwitchCase")
+            (child! w "test" (ast/a n))
+            (children! w "consequent" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-TRY)
+          (do
+            (quoted! w "TryStatement")
+            (child! w "block" (ast/a n))
+            (child! w "handler" (ast/b n))
+            (child! w "finalizer" (.c n))
+            0)
+        (= (.kind n) ast/CATCH)
+          (do
+            (quoted! w "CatchClause")
+            (child! w "param" (ast/a n))
+            (child! w "body" (ast/b n))
+            0)
+        (= (.kind n) ir/OP-JS-MEMBER)
+          (do
+            (quoted! w "MemberExpression")
+            (child! w "object" (ast/a n))
+            (child! w "property" (ast/b n))
+            (boolean! w "computed" false)
+            (boolean! w "optional" false)
+            0)
+        (= (.kind n) ir/OP-JS-COMPUTED-MEMBER)
+          (do
+            (quoted! w "MemberExpression")
+            (child! w "object" (ast/a n))
+            (child! w "property" (ast/b n))
+            (boolean! w "computed" true)
+            (boolean! w "optional" false)
+            0)
+        (= (.kind n) ir/OP-JS-OPTIONAL-MEMBER)
+          (do
+            (quoted! w "MemberExpression")
+            (child! w "object" (ast/a n))
+            (child! w "property" (ast/b n))
+            (boolean! w "computed" false)
+            (boolean! w "optional" true)
+            0)
+        (= (.kind n) ir/OP-JS-OPTIONAL-COMPUTED-MEMBER)
+          (do
+            (quoted! w "MemberExpression")
+            (child! w "object" (ast/a n))
+            (child! w "property" (ast/b n))
+            (boolean! w "computed" true)
+            (boolean! w "optional" true)
+            0)
+        (= (.kind n) ir/OP-JS-CALL)
+          (do
+            (quoted! w "CallExpression")
+            (child! w "callee" (ast/a n))
+            (children! w "arguments" (.first n))
+            (optional! w "typeArguments" (.c n))
+            (boolean! w "optional" false)
+            0)
+        (= (.kind n) ir/OP-JS-OPTIONAL-CALL)
+          (do
+            (quoted! w "CallExpression")
+            (child! w "callee" (ast/a n))
+            (children! w "arguments" (.first n))
+            (optional! w "typeArguments" (.c n))
+            (boolean! w "optional" true)
+            0)
+        (= (.kind n) ast/CHAIN)
+          (do (quoted! w "ChainExpression") (child! w "expression" (ast/a n)) 0)
+        (= (.kind n) ir/OP-JS-ARRAY)
+          (do
+            (quoted! w "ArrayExpression")
+            (children! w "elements" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-OBJECT)
+          (do
+            (quoted! w "ObjectExpression")
+            (children! w "properties" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-ELISION) (do (quoted! w "") (text! w "null") 0)
+        (= (.kind n) ir/OP-JS-PROPERTY)
+          (do
+            (quoted! w "Property")
+            (child! w "key" (ast/a n))
+            (child! w "value" (ast/b n))
+            (named! w "kind" "init")
+            (boolean! w "optional" false)
+            (boolean! w "computed" false)
+            (boolean! w "method" false)
+            (boolean! w "shorthand" (!= (ast/attribute n) (cast u64 0)))
+            0)
+        (= (.kind n) ast/PROPERTY)
+          (do
+            (quoted! w "Property")
+            (child! w "key" (ast/a n))
+            (child! w "value" (ast/b n))
+            (named! w "kind" "init")
+            (boolean! w "optional" false)
+            (boolean! w "computed" false)
+            (boolean! w "method" false)
+            (boolean! w "shorthand" (!= (ast/attribute n) (cast u64 0)))
+            0)
+        (= (.kind n) ir/OP-JS-SPREAD)
+          (do (quoted! w "SpreadElement") (child! w "argument" (ast/a n)) 0)
+        (= (.kind n) ast/REST)
+          (do
+            (quoted! w "RestElement")
+            (child! w "argument" (ast/a n))
+            (boolean! w "optional" false)
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ast/ASSIGNMENT-PATTERN)
+          (do
+            (quoted! w "AssignmentPattern")
+            (child! w "left" (ast/a n))
+            (child! w "right" (ast/b n))
+            (boolean! w "optional" false)
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ast/OBJECT-PATTERN)
+          (do
+            (quoted! w "ObjectPattern")
+            (children! w "properties" (.first n))
+            (annotation! w "typeAnnotation" (.c n))
+            (boolean! w "optional" false)
+            (children! w "decorators" (ast/a n))
+            0)
+        (= (.kind n) ast/ARRAY-PATTERN)
+          (do
+            (quoted! w "ArrayPattern")
+            (children! w "elements" (.first n))
+            (annotation! w "typeAnnotation" (.c n))
+            (boolean! w "optional" false)
+            (children! w "decorators" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-TEMPLATE)
+          (do
+            (quoted! w "TemplateLiteral")
+            (children! w "quasis" (.first n))
+            (children! w "expressions" (ast/a n))
+            0)
+        (= (.kind n) ast/TEMPLATE-ELEMENT)
+          (do
+            (quoted! w "TemplateElement")
+            (boolean! w
+                      "tail"
+                      (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0)))
+            (key! w "value")
+            (text! w "{\"raw\":")
+            (string! w
+                     (.source w)
+                     (+ (.start n) (cast u32 1))
+                     (- (.end n)
+                        (if (!= (p/iand (.flags n) (cast u16 1)) (cast u16 0))
+                            (cast u32 1)
+                            (cast u32 2))))
+            (key! w "cooked")
+            (decoded! w n)
+            (byte! w (cast u8 125))
+            0)
+        (= (.kind n) ir/OP-JS-TAGGED-TEMPLATE)
+          (do
+            (quoted! w "TaggedTemplateExpression")
+            (let [tag (ast/node (.arena w) (.first n))]
+              (if (= (.kind tag) ir/OP-TS-INSTANTIATION)
+                  (do
+                    (child! w "tag" (.first tag))
+                    (child! w
+                            "typeArguments"
+                            (.next (ast/node (.arena w) (.first tag)))))
+                  (child! w "tag" (.first n))))
+            (child! w "quasi" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-JS-JSX-ELEMENT)
+          (do
+            (quoted! w "JSXElement")
+            (child! w "openingElement" (ast/a n))
+            (child! w "closingElement" (ast/b n))
+            (children! w "children" (.first n))
+            0)
+        (= (.kind n) ast/JSX-FRAGMENT)
+          (do
+            (quoted! w "JSXFragment")
+            (child! w "openingFragment" (ast/a n))
+            (child! w "closingFragment" (ast/b n))
+            (children! w "children" (.first n))
+            0)
+        (= (.kind n) ast/JSX-IDENTIFIER)
+          (do
+            (quoted! w "JSXIdentifier")
+            (key! w "name")
+            (string! w (.source w) (ast/a n) (ast/b n))
+            0)
+        (= (.kind n) ast/JSX-MEMBER)
+          (do
+            (quoted! w "JSXMemberExpression")
+            (child! w "object" (ast/a n))
+            (child! w "property" (ast/b n))
+            0)
+        (= (.kind n) ast/JSX-NAMESPACE)
+          (do
+            (quoted! w "JSXNamespacedName")
+            (child! w "namespace" (ast/a n))
+            (child! w "name" (ast/b n))
+            0)
+        (= (.kind n) ast/JSX-OPENING)
+          (do
+            (quoted! w "JSXOpeningElement")
+            (child! w "name" (ast/a n))
+            (children! w "attributes" (.first n))
+            (optional! w "typeArguments" (.c n))
+            (boolean! w "selfClosing" (!= (.flags n) (cast u16 0)))
+            0)
+        (= (.kind n) ast/JSX-CLOSING)
+          (do (quoted! w "JSXClosingElement") (child! w "name" (ast/a n)) 0)
+        (= (.kind n) ast/JSX-OPENING-FRAGMENT)
+          (do (quoted! w "JSXOpeningFragment") 0)
+        (= (.kind n) ast/JSX-CLOSING-FRAGMENT)
+          (do (quoted! w "JSXClosingFragment") 0)
+        (= (.kind n) ast/JSX-ATTRIBUTE)
+          (do
+            (quoted! w "JSXAttribute")
+            (child! w "name" (ast/a n))
+            (child! w "value" (ast/b n))
+            0)
+        (= (.kind n) ast/JSX-SPREAD-ATTRIBUTE)
+          (do
+            (quoted! w "JSXSpreadAttribute")
+            (child! w "argument" (ast/a n))
+            0)
+        (= (.kind n) ast/JSX-CONTAINER)
+          (do
+            (quoted! w "JSXExpressionContainer")
+            (child! w "expression" (ast/a n))
+            0)
+        (= (.kind n) ast/JSX-EMPTY) (do (quoted! w "JSXEmptyExpression") 0)
+        (= (.kind n) ast/JSX-SPREAD-CHILD)
+          (do (quoted! w "JSXSpreadChild") (child! w "expression" (ast/a n)) 0)
+        (= (.kind n) ast/JSX-TEXT)
+          (do
+            (quoted! w "JSXText")
+            (key! w "value")
+            (decoded! w n)
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-ALIAS)
+          (do
+            (quoted! w "TSTypeAliasDeclaration")
+            (child! w "id" (ast/a n))
+            (if (flag n (cast u64 1))
+                (do
+                  (child! w "typeParameters" (nth w n 0))
+                  (child! w
+                          "typeAnnotation"
+                          (.first (ast/node (.arena w) (nth w n 1)))))
+                (child! w
+                        "typeAnnotation"
+                        (.first (ast/node (.arena w) (nth w n 0)))))
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-REFERENCE)
+          (do
+            (quoted! w "TSTypeReference")
+            (key! w "typeName")
+            (entity! w (ast/a n))
+            (optional! w "typeArguments" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-TS-QUALIFIED-TYPE)
+          (do
+            (quoted! w "TSQualifiedName")
+            (key! w "left")
+            (entity! w (if (!= (ast/b n) ast/NONE) (ast/b n) (nth w n 0)))
+            (child! w "right" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-TS-LITERAL-TYPE)
+          (do (quoted! w "TSLiteralType") (child! w "literal" (ast/a n)) 0)
+        (= (.kind n) ir/OP-TS-UNION-TYPE)
+          (do (quoted! w "TSUnionType") (children! w "types" (.first n)) 0)
+        (= (.kind n) ir/OP-TS-INTERSECTION-TYPE)
+          (do
+            (quoted! w "TSIntersectionType")
+            (children! w "types" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-ARRAY-TYPE)
+          (do (quoted! w "TSArrayType") (child! w "elementType" (nth w n 0)) 0)
+        (= (.kind n) ir/OP-TS-TUPLE-TYPE)
+          (do
+            (quoted! w "TSTupleType")
+            (children! w "elementTypes" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-PARENTHESIZED-TYPE)
+          (do
+            (quoted! w "TSParenthesizedType")
+            (child! w "typeAnnotation" (nth w n 0))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-ARGUMENTS)
+          (do
+            (quoted! w "TSTypeParameterInstantiation")
+            (children! w "params" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-PARAMETERS)
+          (do
+            (quoted! w "TSTypeParameterDeclaration")
+            (children! w "params" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-INDEXED-ACCESS-TYPE)
+          (do
+            (quoted! w "TSIndexedAccessType")
+            (child! w "objectType" (nth w n 0))
+            (child! w "indexType" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-OPERATOR)
+          (do
+            (quoted! w "TSTypeOperator")
+            (child! w "typeAnnotation" (nth w n 0))
+            (named! w
+                    "operator"
+                    (cond (= (ast/attribute n) (cast u64 1)) "keyof"
+                          (= (ast/attribute n) (cast u64 2)) "readonly"
+                          :else "unique"))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-LITERAL)
+          (do (quoted! w "TSTypeLiteral") (children! w "members" (.first n)) 0)
+        (= (.kind n) ir/OP-TS-CONDITIONAL-TYPE)
+          (do
+            (quoted! w "TSConditionalType")
+            (child! w "checkType" (nth w n 0))
+            (child! w "extendsType" (nth w n 1))
+            (child! w "trueType" (nth w n 2))
+            (child! w "falseType" (nth w n 3))
+            0)
+        (= (.kind n) ir/OP-TS-INFER-TYPE)
+          (do
+            (quoted! w "TSInferType")
+            (child! w "typeParameter" (nth w n 0))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-PARAMETER)
+          (do
+            (quoted! w "TSTypeParameter")
+            (child! w "name" (ast/a n))
+            (if (flag n (cast u64 1)) (child! w "constraint" (nth w n 0)) 0)
+            (if (flag n (cast u64 2))
+                (child! w "default" (nth w n (if (flag n (cast u64 1)) 1 0)))
+                0)
+            (boolean! w "const" (flag n (cast u64 4)))
+            (boolean! w "in" (flag n (cast u64 8)))
+            (boolean! w "out" (flag n (cast u64 16)))
+            0)
+        (= (.kind n) ir/OP-TS-PROPERTY-SIGNATURE)
+          (do
+            (quoted! w "TSPropertySignature")
+            (child! w "key" (ast/a n))
+            (if (flag n (cast u64 8))
+                (type-annotation! w
+                                  "typeAnnotation"
+                                  (nth w n (if (flag n (cast u64 4)) 1 0)))
+                0)
+            (boolean! w "optional" (flag n (cast u64 1)))
+            (boolean! w "readonly" (flag n (cast u64 2)))
+            (boolean! w "computed" (flag n (cast u64 4)))
+            (boolean! w "static" false)
+            0)
+        (= (.kind n) ir/OP-TS-NAMED-TUPLE-MEMBER)
+          (do
+            (quoted! w "TSNamedTupleMember")
+            (child! w "label" (ast/a n))
+            (child! w "elementType" (nth w n 0))
+            (boolean! w "optional" (flag n (cast u64 1)))
+            0)
+        (= (.kind n) ir/OP-TS-OPTIONAL-TYPE)
+          (do
+            (quoted! w "TSOptionalType")
+            (child! w "typeAnnotation" (nth w n 0))
+            0)
+        (= (.kind n) ir/OP-TS-REST-TYPE)
+          (do
+            (quoted! w "TSRestType")
+            (child! w "typeAnnotation" (nth w n 0))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-QUERY)
+          (do
+            (quoted! w "TSTypeQuery")
+            (key! w "exprName")
+            (entity! w (nth w n 0))
+            (optional! w "typeArguments" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-JS-BIGINT)
+          (do
+            (quoted! w "Literal")
+            (key! w "bigint")
+            (decoded! w n)
+            (text! w ",\"value\":null")
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-JS-REGEXP)
+          (do
+            (quoted! w "Literal")
+            (text! w ",\"value\":null,\"regex\":{\"pattern\":")
+            (string! w (.source w) (ast/a n) (ast/b n))
+            (key! w "flags")
+            (string! w (.source w) (.c n) (ast/d n))
+            (byte! w (cast u8 125))
+            (key! w "raw")
+            (string! w (.source w) (.start n) (.end n))
+            0)
+        (= (.kind n) ir/OP-TS-NON-NULL)
+          (do
+            (quoted! w "TSNonNullExpression")
+            (child! w "expression" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-IMPORT-EXPRESSION)
+          (do
+            (quoted! w "ImportExpression")
+            (child! w "source" (.first n))
+            (child! w "options" (nth w n 1))
+            (key! w "phase")
+            (text! w "null")
+            0)
+        (= (.kind n) ir/OP-JS-META-PROPERTY)
+          (do
+            (quoted! w "MetaProperty")
+            (key! w "meta")
+            (text! w "{\"type\":\"Identifier\",\"name\":")
+            (quoted! w (if (= (ast/attribute n) (cast u64 1)) "import" "new"))
+            (text! w ",\"decorators\":[],\"optional\":false}")
+            (key! w "property")
+            (text! w "{\"type\":\"Identifier\",\"name\":")
+            (quoted! w (if (= (ast/attribute n) (cast u64 1)) "meta" "target"))
+            (text! w ",\"decorators\":[],\"optional\":false}")
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-ASSERTION)
+          (do
+            (quoted! w
+                     (cond (= (ast/attribute n) (cast u64 1)) "TSAsExpression"
+                           (= (ast/attribute n) (cast u64 2))
+                             "TSSatisfiesExpression"
+                           :else "TSTypeAssertion"))
+            (child! w "expression" (nth w n 0))
+            (child! w "typeAnnotation" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-TS-INSTANTIATION)
+          (do
+            (quoted! w "TSInstantiationExpression")
+            (child! w "expression" (nth w n 0))
+            (child! w "typeArguments" (nth w n 1))
+            0)
+        (= (.kind n) ir/OP-TS-ENUM)
+          (do
+            (quoted! w "TSEnumDeclaration")
+            (child! w "id" (ast/a n))
+            (boolean! w "const" (flag n (cast u64 1)))
+            (boolean! w "declare" (flag n (cast u64 2)))
+            (key! w "body")
+            (text! w "{\"type\":\"TSEnumBody\",\"members\":")
+            (list! w (.first n))
+            (byte! w (cast u8 125))
+            0)
+        (= (.kind n) ir/OP-TS-ENUM-MEMBER)
+          (do
+            (quoted! w "TSEnumMember")
+            (child! w "id" (ast/a n))
+            (optional! w "initializer" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-MODULE)
+          (do
+            (quoted! w "TSModuleDeclaration")
+            (child! w "id" (ast/a n))
+            (if (!= (ast/b n) ast/NONE)
+                (do (key! w "body") (module-body! w (ast/b n)))
+                0)
+            (named! w
+                    "kind"
+                    (cond (flag n (cast u64 2)) "global"
+                          (flag n (cast u64 1)) "namespace"
+                          :else "module"))
+            (boolean! w "declare" (flag n (cast u64 4)))
+            (boolean! w "global" (flag n (cast u64 2)))
+            0)
+        (= (.kind n) ir/OP-TS-EXPORT-ASSIGNMENT)
+          (do
+            (quoted! w "TSExportAssignment")
+            (child! w "expression" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-NAMESPACE-EXPORT)
+          (do
+            (quoted! w "TSNamespaceExportDeclaration")
+            (child! w "id" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-DECORATOR)
+          (do (quoted! w "Decorator") (child! w "expression" (ast/a n)) 0)
+        (= (.kind n) ast/CLASS-DECLARATION)
+          (do
+            (quoted! w "ClassDeclaration")
+            (child! w "id" (ast/a n))
+            (child! w "superClass" (ast/b n))
+            (child! w "body" (.c n))
+            (optional! w "typeParameters" (ast/d n))
+            (children! w "decorators" (.first n))
+            (key! w "implements")
+            (type-list! w
+                        (ast/a (ast/node (.arena w) (.c n)))
+                        "TSClassImplements")
+            (boolean! w
+                      "abstract"
+                      (!= (p/iand (.flags n) (cast u16 2048)) (cast u16 0)))
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ast/CLASS-EXPRESSION)
+          (do
+            (quoted! w "ClassExpression")
+            (child! w "id" (ast/a n))
+            (child! w "superClass" (ast/b n))
+            (child! w "body" (.c n))
+            (optional! w "typeParameters" (ast/d n))
+            (children! w "decorators" (.first n))
+            (key! w "implements")
+            (type-list! w
+                        (ast/a (ast/node (.arena w) (.c n)))
+                        "TSClassImplements")
+            (boolean! w
+                      "abstract"
+                      (!= (p/iand (.flags n) (cast u16 2048)) (cast u16 0)))
+            (boolean! w
+                      "declare"
+                      (!= (p/iand (.flags n) (cast u16 1024)) (cast u16 0)))
+            0)
+        (= (.kind n) ast/CLASS-BODY)
+          (do (quoted! w "ClassBody") (children! w "body" (.first n)) 0)
+        (= (.kind n) ir/OP-JS-CLASS-STATIC-BLOCK)
+          (do (quoted! w "StaticBlock") (children! w "body" (.first n)) 0)
+        (= (.kind n) ir/OP-JS-CLASS-FIELD)
+          (do
+            (quoted! w
+                     (cond (flag n (cast u64 32)) "TSAbstractPropertyDefinition"
+                           (flag n (cast u64 256)) "AccessorProperty"
+                           :else "PropertyDefinition"))
+            (child! w "key" (ast/a n))
+            (child! w "value" (ast/b n))
+            (optional! w "typeAnnotation" (.c n))
+            (class-flags! w n)
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-CLASS-METHOD)
+          (do
+            (quoted! w
+                     (if (flag n (cast u64 32))
+                         "TSAbstractMethodDefinition"
+                         "MethodDefinition"))
+            (child! w "key" (ast/a n))
+            (child! w "value" (ast/b n))
+            (class-flags! w n)
+            (named! w
+                    "kind"
+                    (cond (flag n (cast u64 512)) "get"
+                          (flag n (cast u64 1024)) "set"
+                          (spelling? w
+                                     (ast/node (.arena w) (ast/a n))
+                                     "constructor")
+                            "constructor"
+                          :else "method"))
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-PARAMETER-PROPERTY)
+          (do
+            (quoted! w "TSParameterProperty")
+            (child! w "parameter" (ast/a n))
+            (class-flags! w n)
+            (children! w "decorators" (.first n))
+            0)
+        (= (.kind n) ir/OP-TS-IMPORT-EQUALS)
+          (do
+            (quoted! w "TSImportEqualsDeclaration")
+            (child! w "id" (ast/a n))
+            (child! w "moduleReference" (.first n))
+            (named! w "importKind" (if (flag n (cast u64 1)) "type" "value"))
+            0)
+        (= (.kind n) ir/OP-TS-MODULE-REFERENCE)
+          (do
+            (quoted! w "TSExternalModuleReference")
+            (child! w "expression" (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-EXPORT)
+          (do
+            (quoted! w
+                     (if (= (ast/attribute n) (cast u64 2))
+                         "ExportDefaultDeclaration"
+                         "ExportNamedDeclaration"))
+            (child! w "declaration" (ast/a n))
+            (if (= (ast/attribute n) (cast u64 2))
+                (named! w "exportKind" "value")
+                0)
+            (if (= (ast/attribute n) (cast u64 0))
+                (do
+                  (named! w
+                          "exportKind"
+                          (if (or (= (.kind (ast/node (.arena w) (ast/a n)))
+                                     ir/OP-TS-TYPE-ALIAS)
+                                  (= (.kind (ast/node (.arena w) (ast/a n)))
+                                     ir/OP-TS-INTERFACE))
+                              "type"
+                              "value"))
+                  (text! w
+                         ",\"specifiers\":[],\"source\":null,\"attributes\":[]"))
+                0)
+            0)
+        (= (.kind n) ir/OP-JS-EXPORT-SPECIFIER)
+          (do
+            (quoted! w "ExportSpecifier")
+            (child! w "local" (ast/a n))
+            (child! w "exported" (ast/b n))
+            (named! w "exportKind" (if (flag n (cast u64 1)) "type" "value"))
+            0)
+        (= (.kind n) ir/OP-JS-IMPORT-SPECIFIER)
+          (do
+            (quoted! w
+                     (cond (flag n (cast u64 2)) "ImportDefaultSpecifier"
+                           (flag n (cast u64 4)) "ImportNamespaceSpecifier"
+                           :else "ImportSpecifier"))
+            (child! w "local" (ast/a n))
+            (if (and (not (flag n (cast u64 2))) (not (flag n (cast u64 4))))
+                (do
+                  (child! w "imported" (ast/b n))
+                  (named! w
+                          "importKind"
+                          (if (flag n (cast u64 1)) "type" "value")))
+                0)
+            0)
+        (= (.kind n) ir/OP-JS-IMPORT-ATTRIBUTE)
+          (do
+            (quoted! w "ImportAttribute")
+            (child! w "key" (ast/a n))
+            (child! w "value" (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-IMPORT)
+          (do
+            (quoted! w "ImportDeclaration")
+            (module-specifiers! w n)
+            (named! w "importKind" (if (flag n (cast u64 1)) "type" "value"))
+            (key! w "phase")
+            (if (flag n (cast u64 2))
+                (quoted! w "source")
+                (if (flag n (cast u64 4)) (quoted! w "defer") (text! w "null")))
+            0)
+        (= (.kind n) ir/OP-JS-EXPORT-DECLARATION)
+          (do
+            (quoted! w
+                     (if (flag n (cast u64 2))
+                         "ExportAllDeclaration"
+                         "ExportNamedDeclaration"))
+            (module-specifiers! w n)
+            (named! w "exportKind" (if (flag n (cast u64 1)) "type" "value"))
+            (if (not (flag n (cast u64 2))) (child! w "declaration" ast/NONE) 0)
+            0)
+        (= (.kind n) ir/OP-JS-PREFIX-KEYWORD)
+          (let [argument (.first n)]
+            (cond (spelling? w n "new")
+                    (do
+                      (quoted! w "NewExpression")
+                      (if (and (!= argument ast/NONE)
+                               (= (.kind (ast/node (.arena w) argument))
+                                  ir/OP-JS-CALL))
+                          (let [call (ast/node (.arena w) argument)]
+                            (child! w "callee" (ast/a call))
+                            (children! w "arguments" (.first call))
+                            (optional! w "typeArguments" (.c call)))
+                          (do
+                            (child! w "callee" argument)
+                            (text! w ",\"arguments\":[]"))))
+                  (spelling? w n "await")
+                    (do
+                      (quoted! w "AwaitExpression")
+                      (child! w "argument" argument))
+                  (spelling? w n "yield")
+                    (do
+                      (quoted! w "YieldExpression")
+                      (child! w "argument" argument)
+                      (boolean! w "delegate" false))
+                  :else
+                    (do
+                      (quoted! w "UnaryExpression")
+                      (key! w "operator")
+                      (string! w (.source w) (ast/a n) (ast/b n))
+                      (child! w "argument" argument)
+                      (boolean! w "prefix" true)))
+            0)
+        (= (.kind n) ir/OP-TS-INTERFACE) (interface! w n)
+        (= (.kind n) ir/OP-TS-FUNCTION-TYPE-PARAMETER)
+          (if (flag n (cast u64 2))
+              (do
+                (quoted! w "RestElement")
+                (key! w "argument")
+                (parameter-core! w n)
+                (text! w ",\"decorators\":[],\"optional\":false")
+                (type-annotation! w "typeAnnotation" (.c n))
+                0)
+              (do
+                (if (flag n (cast u64 8))
+                    (body! w (ast/node (.arena w) (ast/a n)))
+                    (do
+                      (quoted! w "Identifier")
+                      (key! w "name")
+                      (decoded! w (ast/node (.arena w) (ast/a n)))))
+                (text! w ",\"decorators\":[]")
+                (boolean! w "optional" (flag n (cast u64 1)))
+                (type-annotation! w "typeAnnotation" (.c n))
+                0))
+        (= (.kind n) ir/OP-TS-FUNCTION-TYPE)
+          (do (quoted! w "TSFunctionType") (callable-parts! w n) 0)
+        (= (.kind n) ir/OP-TS-CONSTRUCTOR-TYPE)
+          (do
+            (quoted! w "TSConstructorType")
+            (boolean! w "abstract" (flag n (cast u64 2)))
+            (callable-parts! w n)
+            0)
+        (= (.kind n) ir/OP-TS-METHOD-SIGNATURE)
+          (do
+            (quoted! w "TSMethodSignature")
+            (child! w "key" (ast/a n))
+            (boolean! w "computed" (flag n (cast u64 8)))
+            (boolean! w "optional" (flag n (cast u64 4)))
+            (boolean! w "readonly" false)
+            (boolean! w "static" false)
+            (named! w
+                    "kind"
+                    (cond (flag n (cast u64 16)) "get"
+                          (flag n (cast u64 32)) "set"
+                          :else "method"))
+            (callable-parts! w n)
+            0)
+        (= (.kind n) ir/OP-TS-CALL-SIGNATURE)
+          (do (quoted! w "TSCallSignatureDeclaration") (callable-parts! w n) 0)
+        (= (.kind n) ir/OP-TS-CONSTRUCT-SIGNATURE)
+          (do
+            (quoted! w "TSConstructSignatureDeclaration")
+            (callable-parts! w n)
+            0)
+        (= (.kind n) ir/OP-TS-INDEX-SIGNATURE)
+          (do
+            (quoted! w "TSIndexSignature")
+            (key! w "parameters")
+            (byte! w (cast u8 91))
+            (node! w (nth w n 0))
+            (byte! w (cast u8 93))
+            (type-annotation! w "typeAnnotation" (nth w n 1))
+            (boolean! w "readonly" (flag n (cast u64 2)))
+            (boolean! w "static" false)
+            0)
+        (= (.kind n) ir/OP-TS-MAPPED-TYPE)
+          (do
+            (quoted! w "TSMappedType")
+            (let [parameter (ast/node (.arena w) (nth w n 0))]
+              (child! w "key" (ast/a parameter))
+              (child! w "constraint" (.first parameter)))
+            (mapped-modifier! w
+                              "readonly"
+                              (p/iand (ast/attribute n) (cast u64 3)))
+            (mapped-modifier! w
+                              "optional"
+                              (p/iand (p/ishr (ast/attribute n) (cast u64 2))
+                                      (cast u64 3)))
+            (if (flag n (cast u64 16))
+                (child! w "nameType" (nth w n 1))
+                (child! w "nameType" ast/NONE))
+            (if (flag n (cast u64 32))
+                (child! w
+                        "typeAnnotation"
+                        (nth w n (if (flag n (cast u64 16)) 2 1)))
+                0)
+            0)
+        (= (.kind n) ir/OP-TS-IMPORT-TYPE)
+          (do
+            (quoted! w "TSImportType")
+            (child! w "source" (ast/a n))
+            (let [(mut index) 0]
+              (if (flag n (cast u64 1))
+                  (do
+                    (child! w "options" (nth w n (load index)))
+                    (set! index (+ (load index) 1)))
+                  (child! w "options" ast/NONE))
+              (if (flag n (cast u64 2))
+                  (do
+                    (key! w "qualifier")
+                    (entity! w (nth w n (load index)))
+                    (set! index (+ (load index) 1)))
+                  (child! w "qualifier" ast/NONE))
+              (if (flag n (cast u64 4))
+                  (child! w "typeArguments" (nth w n (load index)))
+                  (child! w "typeArguments" ast/NONE)))
+            0)
+        (= (.kind n) ir/OP-TS-TYPE-PREDICATE)
+          (do
+            (quoted! w "TSTypePredicate")
+            (key! w "parameterName")
+            (entity! w (nth w n 0))
+            (boolean! w "asserts" (flag n (cast u64 1)))
+            (if (flag n (cast u64 2))
+                (type-annotation! w "typeAnnotation" (nth w n 1))
+                (child! w "typeAnnotation" ast/NONE))
+            0)
+        (= (.kind n) ir/OP-TS-TEMPLATE-LITERAL-TYPE)
+          (if (= (ast/a n) ast/NONE)
+              (do
+                (quoted! w "TSLiteralType")
+                (key! w "literal")
+                (text! w "{\"type\":\"TemplateLiteral\"")
+                (children! w "quasis" (.first n))
+                (text! w ",\"expressions\":[]}")
+                0)
+              (do
+                (quoted! w "TSTemplateLiteralType")
+                (children! w "quasis" (.first n))
+                (children! w "types" (ast/a n))
+                0))
+        (= (.kind n) ir/OP-TS-TEMPLATE-ELEMENT)
+          (do
+            (quoted! w "TemplateElement")
+            (boolean! w "tail" (= (.next n) ast/NONE))
+            (key! w "value")
+            (text! w "{\"raw\":")
+            (string! w (.source w) (.start n) (.end n))
+            (key! w "cooked")
+            (decoded! w n)
+            (byte! w (cast u8 125))
+            0)
+        (= (.kind n) ir/OP-TS-CLASS-INDEX-SIGNATURE)
+          (do
+            (quoted! w "TSIndexSignature")
+            (key! w "parameters")
+            (byte! w (cast u8 91))
+            (node! w (ast/a n))
+            (byte! w (cast u8 93))
+            (optional! w "typeAnnotation" (ast/b n))
+            (class-flags! w n)
+            0)
+        (= (.kind n) ir/OP-JS-BINDING-IDENTIFIER)
+          (do
+            (quoted! w "Identifier")
+            (key! w "name")
+            (decoded! w n)
+            (binding-metadata! w n (.first n))
+            0)
+        (= (.kind n) ir/OP-JS-OBJECT-BINDING-PATTERN)
+          (do
+            (quoted! w "ObjectPattern")
+            (children! w "properties" (.first n))
+            (binding-metadata! w n (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-ARRAY-BINDING-PATTERN)
+          (do
+            (quoted! w "ArrayPattern")
+            (children! w "elements" (.first n))
+            (binding-metadata! w n (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-BINDING-PROPERTY)
+          (do
+            (quoted! w "Property")
+            (child! w "key" (ast/a n))
+            (child! w "value" (nth w n (if (flag n (cast u64 2)) 1 0)))
+            (boolean! w "computed" (flag n (cast u64 2)))
+            (boolean! w "shorthand" (flag n (cast u64 1)))
+            (boolean! w "method" false)
+            (named! w "kind" "init")
+            (boolean! w "optional" false)
+            0)
+        (= (.kind n) ir/OP-JS-REST-BINDING)
+          (do
+            (quoted! w "RestElement")
+            (child! w "argument" (.first n))
+            (binding-metadata! w n (ast/a n))
+            0)
+        (= (.kind n) ir/OP-JS-ASSIGNMENT-BINDING)
+          (do
+            (quoted! w "AssignmentPattern")
+            (child! w "left" (.first n))
+            (child! w "right" (nth w n 1))
+            (binding-metadata! w n (ast/a n))
+            0)
+        (= (.kind n) ast/PRIVATE-IDENTIFIER)
+          (do (quoted! w "PrivateIdentifier") (key! w "name") (decoded! w n) 0)
+        :else
+          (do
+            (quoted! w "UnsupportedSyntax")
+            (key! w "nativeKind")
+            (integer! w (cast u32 (.kind n)))
+            (set! (.error w) 8)
+            0))
+  0)
+
+(defstruct Result [(count i64) (error i64)])
+
+(defn write! [(arena (ptr ast/Arena))
+              (root u32)
+              (source (ptr u8))
+              (output (ptr u8))
+              (capacity i64)] (-> Result)
+  (let [writer (p/alloc-stack Writer)]
+    (store! writer
+            (Writer
+              :output output
+              :capacity capacity
+              :count 0
+              :error ast/OK
+              :source source
+              :arena arena
+              :depth 0))
+    (node! writer root)
+    (Result :count (.count writer) :error (.error writer))))

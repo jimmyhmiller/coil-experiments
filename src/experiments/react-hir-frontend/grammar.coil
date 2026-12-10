@@ -1,7 +1,6 @@
 (module experiments.react-hir-frontend.grammar)
 
 (import "coil.primitive" :as p)
-(import "coil.slice" :use [slice-get])
 
 ;; Grammar data stays declarative. The metaprogram below validates one unified
 ;; S-expression frontend description and lowers it to straight-line queries.
@@ -189,16 +188,42 @@
               (do (p/report lexeme "operator string width must be in [1, 3]") 1)))
         :else (do (p/report lexeme "operator must name a terminal or be a string") 1)))
 
+;; Publish byte spellings from the same operator declarations used by dispatch.
+;; Input specializations can prove whether direct source lookahead is suitable.
+(defn compile-operator-data [(groups Code) (terminals Code) (first-group i64) (attributes bool)] (-> Code)
+  (let [spellings (p/code-list-new) (mut group-index) first-group]
+    (loop (if (>= (load group-index) (len groups)) (break)
+      (let [group (get groups (load group-index)) (mut index) 2]
+        (loop (if (>= (load index) (len group)) (break)
+          (let [lexeme (get group (load index)) bytes (p/code-list-new) (mut at) 0]
+            (if (p/code-sym? lexeme)
+              (p/code-list-push! bytes `~(terminal-byte-by-name terminals lexeme))
+              (let [text (p/code-str lexeme)]
+                (loop (if (>= (load at) (len text)) (break)
+                  (do (p/code-list-push! bytes `~(cast i64 (get text (load at))))
+                      (set! at (+ (load at) 1)))))))
+            (let [spelling `[~@(p/code-list-done bytes)]
+                  info (+ (* (p/code-int (get group 1)) 256)
+                    (+ (len spelling)
+                       (if (grammar-symbol? (get group 0) "right") 128 0)))]
+              (p/code-list-push! spellings (if attributes `[~spelling ~info] spelling)))
+            (set! index (+ (load index) 1)))))
+        (set! group-index (+ (load group-index) 1)))))
+    `[~@(p/code-list-done spellings)]))
+
+(defn compile-operator-spellings [(groups Code) (terminals Code) (first-group i64)] (-> Code)
+  (compile-operator-data groups terminals first-group false))
+
 (defn compile-operator-condition
   [(lexeme Code) (terminals Code) (byte0 Code) (byte1 Code) (byte2 Code)] (-> Code)
   (if (p/code-sym? lexeme)
       `(= ~byte0 (cast u8 ~(terminal-byte-by-name terminals lexeme)))
       (let [text (p/code-str lexeme) width (operator-lexeme-width lexeme)
-            first `(= ~byte0 (cast u8 ~(cast i64 (slice-get text 0))))]
+            first `(= ~byte0 (cast u8 ~(cast i64 (get text 0))))]
         (if (= width 1) first
-          (let [second `(and ~first (= ~byte1 (cast u8 ~(cast i64 (slice-get text 1)))))]
+          (let [second `(and ~first (= ~byte1 (cast u8 ~(cast i64 (get text 1)))))]
             (if (= width 2) second
-              `(and ~second (= ~byte2 (cast u8 ~(cast i64 (slice-get text 2)))))))))))
+              `(and ~second (= ~byte2 (cast u8 ~(cast i64 (get text 2)))))))))))
 
 (defn compile-operator-group
   [(groups Code) (terminals Code) (group-index i64) (lexeme-index i64)
@@ -233,20 +258,71 @@
                  ~(compile-operator-info groups terminals group-index (+ lexeme-index 1)
                                          byte0 byte1 byte2)))))))
 
-(defn compile-operator-lookahead
-  [(groups Code) (group-index i64) (lexeme-index i64) (byte0 Code)] (-> Code)
-  (if (>= group-index (p/code-count groups)) `1
+;; Dispatch once on the first terminal byte. Each branch retains declaration
+;; order, so overlapping operators have exactly the specification's priority.
+(defn operator-first-byte [(lexeme Code) (terminals Code)] (-> i64)
+  (if (p/code-sym? lexeme) (terminal-byte-by-name terminals lexeme)
+    (cast i64 (get (p/code-str lexeme) 0))))
+
+(defn compile-operator-prefix
+  [(groups Code) (terminals Code) (group-index i64) (lexeme-index i64)
+   (first i64) (byte1 Code) (byte2 Code)] (-> Code)
+  (if (>= group-index (p/code-count groups)) `0
     (let [group (p/code-nth groups group-index)]
       (if (>= lexeme-index (p/code-count group))
-          (compile-operator-lookahead groups (+ group-index 1) 2 byte0)
-          (let [lexeme (p/code-nth group lexeme-index)
-                width (operator-lexeme-width lexeme)]
-            (if (or (p/code-sym? lexeme) (= width 1))
-                (compile-operator-lookahead groups group-index (+ lexeme-index 1) byte0)
-                (let [text (p/code-str lexeme)]
-                  `(if (= ~byte0 (cast u8 ~(cast i64 (slice-get text 0)))) ~width
-                     ~(compile-operator-lookahead groups group-index
-                                                  (+ lexeme-index 1) byte0)))))))))
+        (compile-operator-prefix groups terminals (+ group-index 1) 2 first byte1 byte2)
+        (let [lexeme (p/code-nth group lexeme-index)]
+          (if (!= (operator-first-byte lexeme terminals) first)
+            (compile-operator-prefix groups terminals group-index (+ lexeme-index 1) first byte1 byte2)
+            (let [width (operator-lexeme-width lexeme)
+                  info (+ (* (p/code-int (p/code-nth group 1)) 256)
+                          (+ width (if (grammar-symbol? (p/code-nth group 0) "right") 128 0)))]
+              (if (= width 1) `~info
+                (let [text (p/code-str lexeme)
+                      check `(= ~byte1 (cast u8 ~(cast i64 (get text 1))))]
+                  `(if ~(if (= width 2) check
+                            `(and ~check (= ~byte2 (cast u8 ~(cast i64 (get text 2))))))
+                    ~info
+                    ~(compile-operator-prefix groups terminals group-index (+ lexeme-index 1) first byte1 byte2)))))))))))
+
+(defn compile-operator-dispatch
+  [(groups Code) (terminals Code) (byte0 Code) (byte1 Code) (byte2 Code)] (-> Code)
+  (let [seen (p/alloc-stack (array u8 256)) _zero (store! seen (zeroed (array u8 256)))
+        flags (p/cast (ptr u8) seen) clauses (p/code-list-new) (mut group-index) 0]
+    (loop (if (>= (load group-index) (len groups)) (break)
+      (let [group (get groups (load group-index)) (mut index) 2]
+        (loop (if (>= (load index) (len group)) (break)
+          (let [first (operator-first-byte (get group (load index)) terminals)]
+            (if (= (load (p/index flags first)) (cast u8 0))
+              (do (store! (p/index flags first) (cast u8 1))
+                (p/code-list-push! clauses `(= ~byte0 (cast u8 ~first)))
+                (p/code-list-push! clauses (compile-operator-prefix groups terminals 0 2 first byte1 byte2))) 0)
+            (set! index (+ (load index) 1)))))
+        (set! group-index (+ (load group-index) 1)))))
+    `(cond ~@(p/code-list-done clauses) :else 0)))
+
+;; The longest declared spelling beginning with a byte, or zero when no binary
+;; operator starts there. The zero entry lets precedence parsing stop without
+;; entering the operator recognizer for delimiters and other non-operators.
+(defn operator-lookahead-width [(groups Code) (terminals Code) (first i64)] (-> i64)
+  (let [(mut width) 0 (mut group-index) 0]
+    (loop (if (>= (load group-index) (len groups)) (break)
+      (let [group (get groups (load group-index)) (mut index) 2]
+        (loop (if (>= (load index) (len group)) (break)
+          (let [lexeme (get group (load index)) size (operator-lexeme-width lexeme)
+                lead (if (p/code-sym? lexeme) (terminal-byte-by-name terminals lexeme)
+                       (cast i64 (get (p/code-str lexeme) 0)))]
+            (if (and (= first lead) (> size (load width))) (store! width size) 0)
+            (set! index (+ (load index) 1)))))
+        (set! group-index (+ (load group-index) 1)))))
+    (load width)))
+(defn compile-operator-lookahead [(groups Code) (terminals Code) (byte0 Code)] (-> Code)
+  (let [values (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) 256) (break)
+      (do (p/code-list-push! values `~(operator-lookahead-width groups terminals (load index)))
+          (set! index (+ (load index) 1)))))
+    `(cast i64 (load (p/index (p/cast (ptr u8)
+      (p/alloc-static (array u8 256) [~@(p/code-list-done values)])) (cast i64 ~byte0))))))
 
 (defn form-result-symbol [(entry Code)] (-> Code)
   (if (and (p/code-list? entry) (= (p/code-count entry) 3)
@@ -354,6 +430,45 @@
           `(if (= ~step ~atom-index) ~(p/code-nth atom 1) ~rest)
           rest))))
 
+;; Materialize the ordered form rules as a compact event-kind/byte decision
+;; table. Undeclared event kinds share row zero: only terminal rules can match.
+(defn form-table-value [(entries Code) (terminals Code) (events Code)
+                       (kind i64) (byte i64)] (-> i64)
+  (let [(mut index) 0 (mut result) 0]
+    (loop (if (or (>= (load index) (len entries)) (> (load result) 0)) (break)
+      (let [entry (get entries (load index))]
+        (if (if (grammar-symbol? (get entry 0) "event")
+                (= kind (terminal-byte-by-name events (get entry 1)))
+                (= byte (terminal-byte-by-name terminals (get entry 1))))
+          (store! result (+ (load index) 1)) 0)
+        (set! index (+ (load index) 1)))))
+    (load result)))
+
+(defn compile-form-table [(entries Code) (terminals Code) (events Code)
+                         (kind Code) (byte Code)] (-> Code)
+  (let [(mut max-kind) 0 (mut index) 0]
+    (loop (if (>= (load index) (len entries)) (break)
+      (let [entry (get entries (load index))]
+        (if (grammar-symbol? (get entry 0) "event")
+          (let [value (terminal-byte-by-name events (get entry 1))]
+            (if (> value (load max-kind)) (store! max-kind value) 0)) 0)
+        (set! index (+ (load index) 1)))))
+    (let [values (p/code-list-new) (mut row) 0 table (p/fresh-identifier "form-table")
+          type (if (<= (len entries) 255) `u8 `i64)]
+      (loop (if (> (load row) (load max-kind)) (break)
+        (do (store! index 0)
+          (loop (if (>= (load index) 256) (break)
+            (do (p/code-list-push! values
+                   `~(form-table-value entries terminals events (load row) (load index)))
+                (set! index (+ (load index) 1)))))
+          (set! row (+ (load row) 1)))))
+      `(let [~table (p/cast (ptr ~type)
+                      (p/alloc-static (array ~type ~(* (+ (load max-kind) 1) 256))
+                        [~@(p/code-list-done values)]))]
+         (cast i64 (load (p/index ~table
+           (+ (* (if (<= (cast i64 ~kind) ~(load max-kind)) (cast i64 ~kind) 0) 256)
+              (cast i64 ~byte)))))))))
+
 (defn compile-production-terminal
   [(productions Code) (terminals Code) (production-index i64)
    (production Code) (step Code)] (-> Code)
@@ -421,6 +536,8 @@
               precedence-function (p/code-nth operator-section 1)
               width-function (p/code-nth operator-section 2)
               info-function (p/code-nth operator-section 3)
+              spellings-function (p/datum->syntax (p/code-nth operator-section 3) (p/code-str (p/code-nth operator-section 3) "-spellings"))
+              entries-function (p/datum->syntax info-function (p/code-str info-function "-entries"))
               lookahead-function (p/code-nth operator-section 4)
               operator-groups (p/code-nth operator-section 5)
               primary-function (p/code-nth primary-section 1)
@@ -502,21 +619,27 @@
             `(defn ~info-function :inline (Always)
                [(~operator-byte-code u8) (~operator-byte1-code u8) (~operator-byte2-code u8)]
                (-> i64)
-               ~(compile-operator-info operator-groups terminals 0 2
+               ~(compile-operator-dispatch operator-groups terminals
                                        operator-byte-code operator-byte1-code operator-byte2-code)))
           (p/code-list-push! definitions
+            `(defn ~spellings-function [] (-> Code)
+               `~(compile-operator-spellings operator-groups terminals 0)))
+          (p/code-list-push! definitions
+            `(defn ~entries-function [] (-> Code)
+               `~(compile-operator-data operator-groups terminals 0 true)))
+          (p/code-list-push! definitions
             `(defn ~lookahead-function :inline (Always) [(~operator-byte-code u8)] (-> i64)
-               ~(compile-operator-lookahead operator-groups 0 2 operator-byte-code)))
+               ~(compile-operator-lookahead operator-groups terminals operator-byte-code)))
           (p/code-list-push! definitions
             `(defn ~primary-function :inline (Always)
                [(~event-kind-code u8) (~form-byte-code u8)] (-> i64)
-               ~(compile-form-dispatch primary-entries terminals events
-                                       0 event-kind-code form-byte-code)))
+               ~(compile-form-table primary-entries terminals events
+                                       event-kind-code form-byte-code)))
           (p/code-list-push! definitions
             `(defn ~postfix-function :inline (Always)
                [(~event-kind-code u8) (~form-byte-code u8)] (-> i64)
-               ~(compile-form-dispatch postfix-entries terminals events
-                                       0 event-kind-code form-byte-code)))
+               ~(compile-form-table postfix-entries terminals events
+                                       event-kind-code form-byte-code)))
           (p/code-list-push! definitions
             `(defn ~production-terminal-function :inline (Always)
                [(~production-id i64) (~production-step i64)] (-> u8)

@@ -1,0 +1,75 @@
+(module experiments.parser-generator.lookahead-fold-test)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.value-sequence" :as sequence)
+(import "experiments.parser-generator.byte-cursor" :as cursor)
+
+(defstruct Progress [(point i64) (value i64) (done bool)])
+(defn progress [(point i64) (value i64) (done bool)] (-> Progress)
+  (Progress :point point :value value :done done))
+(defn byte-at [(parser (ptr cursor/Cursor)) (index i64)] (-> i64)
+  (cast i64 (get (.source parser) index)))
+(defn consuming-byte [(parser (ptr cursor/Cursor)) (index i64)] (-> i64)
+  (let [byte (get (.source parser) index)] (cursor/expect! parser byte) (cast i64 byte)))
+
+;; Test-only lowering replaces pure data construction markers by ordinary calls.
+(defn* lower [(code Code)] (-> Code)
+  (if (or (p/code-list? code) (p/code-vector? code))
+    (let [items (p/code-list-new) (mut i) 0
+          marker (and (p/code-list? code) (> (len code) 0) (sequence/symbol? (get code 0) "output"))]
+      (if marker (set! i 1) 0)
+      (loop (if (>= (load i) (len code)) (break)
+        (do (p/code-list-push! items (lower (get code (load i)))) (set! i (+ (load i) 1)))))
+      (let [result (p/code-list-done items)] (if (p/code-vector? code) `[~@result] result))) code))
+(defn* define-view [(name Code) (reader Code) (update Code) (done Code) (advance Code)] (-> Code)
+  (let [parser (p/fresh-identifier "parser")]
+    `(defn ~name [(~parser (ptr cursor/Cursor))] (-> Progress)
+      ~(lower (sequence/compile-bound
+        `[(bind initial (construct progress (position) 0 false))
+          (fold-lookahead scan initial (field scan point)
+            (or (field scan done) (>= (field scan point) length))
+            [(bind value (capture (field scan value)))
+             (bind byte (call byte (field scan point)))
+             (bind next-value (capture ~update))
+             (bind next-point (capture ~advance))
+             (bind next (construct progress next-point next-value ~done)) (finish next)])
+          (finish scan)]
+        `[(length (len (cursor/source ~parser)))] `[(byte ~reader 1)] parser `cursor/position `cursor/expect!
+        (sequence/CursorOperations :position `cursor/position :expect `cursor/expect! :peek `cursor/at?
+          :source `cursor/source :report `cursor/report! :eof `cursor/eof? :commit `cursor/commit-span!)
+        `(= (.error ~parser) 0) `(Progress :point -1 :value -1 :done false))))))
+(define-view count-a byte-at (if (= byte 97) (add value 1) value) (not (= byte 97)) (add (field scan point) 1))
+(define-view sum-digits byte-at (if (and (>= byte 48) (<= byte 57)) (add value (add byte -48)) value)
+  (not (and (>= byte 48) (<= byte 57))) (add (field scan point) 1))
+(define-view balanced byte-at (if (= byte 40) (add value 1) (if (= byte 41) (add value -1) value))
+  (= next-value 0) (add (field scan point) 1))
+(define-view stalled byte-at (add value 1) false (field scan point))
+(define-view overshot byte-at (add value 1) false (add (field scan point) 10))
+(define-view consuming consuming-byte (add value 1) false (add (field scan point) 1))
+
+(deftest three-unrelated-views-observe-without-committing-input
+  (let [(mut a) (cursor/Cursor :source "aaab" :position 0 :error 0 :offset 0)
+        (mut d) (cursor/Cursor :source "1234?" :position 0 :error 0 :offset 0)
+        (mut p) (cursor/Cursor :source "(a(b)c)tail" :position 0 :error 0 :offset 0)
+        counted (count-a (mut a)) summed (sum-digits (mut d)) grouped (balanced (mut p))]
+    (assert (= (.value counted) 3)) (assert (= (.point counted) 4)) (assert (.done counted))
+    (assert (= (.value summed) 10)) (assert (= (.point summed) 5)) (assert (.done summed))
+    (assert (= (.value grouped) 0)) (assert (= (.point grouped) 7)) (assert (.done grouped))
+    (assert (= (.position a) 0)) (assert (= (.position d) 0)) (assert (= (.position p) 0))))
+(deftest source-bounds-and-initial-offsets-limit-observation
+  (let [(mut empty) (cursor/Cursor :source "" :position 0 :error 0 :offset 0)
+        (mut offset) (cursor/Cursor :source "xxaaa!" :position 2 :error 0 :offset 0)
+        (mut open) (cursor/Cursor :source "((" :position 0 :error 0 :offset 0)
+        a (count-a (mut empty)) b (count-a (mut offset)) c (balanced (mut open))]
+    (assert (= (.value a) 0)) (assert (= (.point a) 0))
+    (assert (= (.value b) 3)) (assert (= (.point b) 6)) (assert (= (.position offset) 2))
+    (assert (= (.value c) 2)) (assert (= (.point c) 2)) (assert (not (.done c)))))
+(deftest stalled-overshooting-and-consuming-views-fail
+  (let [(mut a) (cursor/Cursor :source "abc" :position 0 :error 0 :offset 0)
+        (mut b) (cursor/Cursor :source "abc" :position 0 :error 0 :offset 0)
+        (mut c) (cursor/Cursor :source "abc" :position 0 :error 0 :offset 0)
+        (mut invalid) (cursor/Cursor :source "a" :position 2 :error 0 :offset 0)
+        x (stalled (mut a)) y (overshot (mut b)) z (consuming (mut c)) bad (count-a (mut invalid))]
+    (assert (= (.point x) -1)) (assert (= (.point y) -1)) (assert (= (.point z) -1)) (assert (= (.point bad) -1))
+    (assert (= (.position a) 0)) (assert (= (.position b) 0))
+    ;; A child violating the read-only contract is rejected, not silently retried.
+    (assert (= (.position c) 1)) (assert (= (.position invalid) 2))))

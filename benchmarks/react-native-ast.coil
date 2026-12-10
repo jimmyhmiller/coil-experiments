@@ -1,0 +1,179 @@
+(module react-native-ast-benchmark)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.ast" :as ast)
+(import "experiments.react-hir-frontend.ast-parser" :as ast-parser)
+(import "experiments.react-hir-frontend.ast-json" :as ast-json)
+
+(extern malloc [i64] (-> (ptr u8)))
+
+(extern free [(ptr u8)] (-> void))
+
+(extern coil_benchmark_monotonic_nanos [] (-> i64))
+
+(extern printf [(ptr i8) ...] (-> i32))
+
+(extern coil_benchmark_consume [(ptr i8) i64] (-> void))
+
+(defn fill-source! [(output (ptr u8)) (pattern (slice u8)) (repetitions i64)]
+  (-> i64)
+  (let [(mut repetition) 0
+        (mut offset) 0]
+    (loop (if (>= (load repetition) repetitions)
+              (break)
+              (do
+                (let [(mut index) 0]
+                  (loop (if (>= (load index) (len pattern))
+                            (break)
+                            (do
+                              (store! (p/index output
+                                               (+ (load offset) (load index)))
+                                      (get pattern (load index)))
+                              (set! index (+ (load index) 1))))))
+                (set! offset (+ (load offset) (len pattern)))
+                (set! repetition (+ (load repetition) 1)))))
+    (load offset)))
+
+(extern fopen [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern fseek [(ptr i8) i64 i32] (-> i32))
+
+(extern ftell [(ptr i8)] (-> i64))
+
+(extern rewind [(ptr i8)] (-> void))
+
+(extern fread [(ptr i8) i64 i64 (ptr i8)] (-> i64))
+
+(extern fclose [(ptr i8)] (-> i32))
+
+(defstruct Input [(data (ptr u8)) (size i64) (ok bool)])
+
+(defn load-input [(path (ptr i8))] (-> Input)
+  (let [file (fopen path c"rb")]
+    (if (= (p/cast i64 file) 0)
+        (Input
+          :data (p/cast (ptr u8) 0)
+          :size 0
+          :ok false)
+        (do
+          (fseek file 0 (cast i32 2))
+          (let [size (ftell file)]
+            (rewind file)
+            (let [buffer (malloc (+ size 64))
+                  read (fread (p/cast (ptr i8) buffer) 1 size file)]
+              (fclose file)
+              (Input
+                :data buffer
+                :size read
+                :ok (= read size))))))))
+
+;; Check the last timed tree after stopping the clock. The separate checker
+;; supplies its expected bytes/hash; node counts alone cannot catch bad links.
+(defstruct TreeValidation [(hash u32) (bytes i64) (error i64)])
+
+(defn validate-tree [(arena (ptr ast/Arena))
+                     (root u32)
+                     (source (ptr u8))
+                     (size i64)] (-> TreeValidation)
+  (let [capacity (+ (+ (* (ast/node-count arena) 512) (* size 12)) 1024)
+        bytes (malloc capacity)]
+    (if (= (p/cast i64 bytes) 0)
+        (TreeValidation
+          :hash (cast u32 0)
+          :bytes 0
+          :error ast/CAPACITY)
+        (let [written (ast-json/write! arena root source bytes capacity)
+              (mut hash) (cast u32 2166136261)
+              (mut index) 0]
+          (loop (if (>= (load index) (.count written))
+                    (break)
+                    (do
+                      (store! hash
+                              (p/imul (p/ixor (load hash)
+                                              (cast u32
+                                                    (load (p/index bytes
+                                                                   (load index)))))
+                                      (cast u32 16777619)))
+                      (set! index (+ (load index) 1)))))
+          (free bytes)
+          (TreeValidation
+            :hash (load hash)
+            :bytes (.count written)
+            :error (.error written))))))
+
+(defn run-source [(source (ptr u8)) (size i64) (rounds i64)] (-> i64)
+  (let [events (p/cast (ptr u32) (malloc (* size 4)))
+        nodes
+          (p/cast (ptr ast/Node)
+                  (malloc (* (+ (* size 2) 32) (p/sizeof ast/Node))))
+        text (malloc (* (+ size 32) 8))
+        arena (p/alloc-stack ast/Arena)]
+    (ast/initialize! arena nodes (+ (* size 2) 32) text (* (+ size 32) 8))
+    (let [(mut warmup) 0]
+      (loop (if (>= (load warmup) 20)
+                (break)
+                (let [parsed
+                        (ast-parser/parse-text! source size events size arena)]
+                  (if (!= (.error parsed) ast/OK)
+                      (do
+                        (printf c"warmup parse failed error=%lld offset=%u\n"
+                                (.error parsed)
+                                (.error-offset parsed))
+                        (break))
+                      (do
+                        (coil_benchmark_consume (p/cast (ptr i8) arena)
+                                                (p/sizeof ast/Arena))
+                        (set! warmup (+ (load warmup) 1))))))))
+    (let [start (coil_benchmark_monotonic_nanos)
+          (mut round) 0
+          (mut checksum) (cast u64 0)
+          (mut failed) false
+          (mut root) ast/NONE]
+      (loop (if (>= (load round) rounds)
+                (break)
+                (let [parsed
+                        (ast-parser/parse-text! source size events size arena)]
+                  (if (!= (.error parsed) ast/OK)
+                      (do
+                        (printf c"parse failed error=%lld offset=%u\n"
+                                (.error parsed)
+                                (.error-offset parsed))
+                        (store! failed true)
+                        (break))
+                      (do
+                        (store! root (.root parsed))
+                        (coil_benchmark_consume (p/cast (ptr i8) arena)
+                                                (p/sizeof ast/Arena))
+                        (set! checksum
+                              (+ (load checksum)
+                                 (cast u64 (ast/node-count arena))))
+                        (set! round (+ (load round) 1)))))))
+      (let [elapsed (- (coil_benchmark_monotonic_nanos) start)
+            validation (validate-tree arena (load root) source size)]
+        (if (!= (.error validation) ast/OK) (store! failed true) 0)
+        (printf c"coil text-to-ast %8.3f GB/s size=%lld rounds=%lld ns=%lld checksum=%llu json-bytes=%lld tree-hash=%u\n"
+                (/ (cast f64 (* size (load round))) (cast f64 elapsed))
+                size
+                (load round)
+                elapsed
+                (load checksum)
+                (.bytes validation)
+                (.hash validation)))
+      (free (p/cast (ptr u8) events))
+      (free (p/cast (ptr u8) nodes))
+      (free text)
+      (if (load failed) 1 0))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (if (> argc (cast i32 1))
+      (let [input (load-input (load (p/index argv 1)))]
+        (if (not (.ok input))
+            66
+            (let [result (run-source (.data input) (.size input) 1000)]
+              (free (.data input))
+              result)))
+      (let [pattern
+              "{ function compute(input) { let x = input + 10; while (x > 0) { x = x - 1; } if (x === 0) { return foo.state({value: [x, input]}); } else { return bar(input); } } }\n"
+            size (* (len pattern) 1000)
+            source (malloc size)]
+        (fill-source! source pattern 1000)
+        (let [result (run-source source size 1000)] (free source) result))))

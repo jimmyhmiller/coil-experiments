@@ -1,0 +1,353 @@
+(module experiments.parser-generator.tokenizer)
+(import "coil.primitive" :as p)
+(import "experiments.parser-generator.generator" :as generator)
+(import "experiments.parser-generator.runtime" :as runtime)
+(import "experiments.parser-generator.tokenizer-runtime" :use * :reexport)
+
+(defn* symbol? [(code Code) (text (slice u8))] (-> bool)
+  (and (p/code-sym? code) (= (p/code-sym code) text)))
+
+(defn* valid-alternatives? [(alternatives Code) (rules Code)] (-> bool)
+  (if (not (and (p/code-vector? alternatives) (> (len alternatives) 0)))
+      (do
+        (generator/reject alternatives
+                          "lexer needs a nonempty alternative vector")
+        false)
+      (let* [nullable (generator/nullable-flags rules)
+            (mut index) 0
+            (mut valid) true]
+        (loop (if (or (>= (load index) (len alternatives)) (not (load valid)))
+                  (break)
+                  (let* [entry (get alternatives (load index))]
+                    (if (not (and (p/code-list? entry)
+                                  (= (len entry) 3)
+                                  (or (symbol? (get entry 0) "emit")
+                                      (symbol? (get entry 0) "skip"))))
+                        (do
+                          (generator/reject entry
+                                            "lexer alternative must be (emit KIND RULE) or (skip RULE FLAGS)")
+                          (store! valid false))
+                        (let* [emit (symbol? (get entry 0) "emit")
+                              rule (get entry (if emit 2 1))
+                              metadata (get entry (if emit 1 2))]
+                          (if (not (and (p/code-sym? rule)
+                                        (p/code-int? metadata)))
+                              (do
+                                (generator/reject entry
+                                                  "lexer rule must be a symbol and metadata must be an integer")
+                                (store! valid false))
+                              (let* [rule-index (generator/rule-index rules rule)]
+                                (cond (< rule-index 0)
+                                        (do
+                                          (generator/reject rule
+                                                            "undefined lexer rule")
+                                          (store! valid false))
+                                      (and (not emit)
+                                           (< (p/code-int metadata) 0))
+                                        (do
+                                          (generator/reject entry
+                                                            "skipped-trivia flags must be nonnegative")
+                                          (store! valid false))
+                                      (!= (p/code-int (get nullable rule-index))
+                                          0)
+                                        (do
+                                          (generator/reject rule
+                                                            "lexer rules must consume input")
+                                          (store! valid false))
+                                      :else 0)))))
+                    (set! index (+ (load index) 1)))))
+        (load valid))))
+
+;; Lexical alternatives and recognition choices share the same ordered,
+;; resource-preserving dispatch compiler.
+(defn* compile-selection [(alternatives Code) (begin i64) (end i64)
+                         (parser Code) (state Code) (rules Code)] (-> Code)
+  (let* [roots (p/code-list-new) (mut index) 0]
+    (loop (if (>= (load index) (len alternatives)) (break)
+      (let* [entry (get alternatives (load index))]
+        (p/code-list-push! roots (get entry (if (symbol? (get entry 0) "emit") 2 1)))
+        (set! index (+ (load index) 1)))))
+    (generator/compile-rule-selection
+      (generator/rule-choice-classes `[~@(p/code-list-done roots)] rules) begin end parser state)))
+
+(defn* compile-metadata [(alternatives Code)
+                        (begin i64)
+                        (end i64)
+                        (selected Code)
+                        (kind Code)
+                        (flags Code)
+                        (emitted Code)] (-> Code)
+  (if (= (- end begin) 1)
+      (let* [entry (get alternatives begin)]
+        (if (symbol? (get entry 0) "emit")
+            `(do (store! ~kind ~(get entry 1)) (store! ~emitted true))
+            `(store! ~flags (p/ior (load ~flags) (cast u64 ~(get entry 2))))))
+      (let* [middle (+ begin (/ (- end begin) 2))]
+        `(if (< ~selected ~middle)
+             ~(compile-metadata alternatives
+                                begin
+                                middle
+                                selected
+                                kind
+                                flags
+                                emitted)
+             ~(compile-metadata alternatives
+                                middle
+                                end
+                                selected
+                                kind
+                                flags
+                                emitted)))))
+
+;; NAME recognizes one lexeme after declared trivia, or a distinct EOF result.
+;; NAME-scan consumes an entire source interval into caller-owned token storage.
+;; Lexical goals are separate declarations selected by parser grammar rules.
+;; Compile the runtime entry points for one declared lexical goal. The parser
+;; namespace is generated from the shared grammar, never supplied by a caller.
+(defn* compile-lexer-goal [(name Code) (parser Code) (rules Code) (alternatives Code)] (-> Code)
+  (let* [scan-name
+                          (p/datum->syntax name (p/code-str name "-scan"))
+                        peek-name
+                          (p/datum->syntax name (p/code-str name "-peek"))
+                        next-name
+                          (p/datum->syntax name (p/code-str name "-next"))
+                        source (p/fresh-identifier "source")
+                        position (p/fresh-identifier "position")
+                        limit (p/fresh-identifier "limit")
+                        state (p/fresh-identifier "state")
+                        begin (p/fresh-identifier "begin")
+                        kind (p/fresh-identifier "kind")
+                        flags (p/fresh-identifier "flags")
+                        emitted (p/fresh-identifier "emitted")
+                        selected (p/fresh-identifier "selected")
+                        (mut has-skip) false (mut alternative) 0]
+    (loop (if (>= (load alternative) (len alternatives)) (break)
+      (do (if (symbol? (get (get alternatives (load alternative)) 0) "skip")
+            (set! has-skip true) 0)
+          (set! alternative (+ (load alternative) 1)))))
+    ;; Without skips every nonempty-input attempt either emits or fails; the
+    ;; iteration is provably single-shot, independent of token/rule names.
+    (let* [step `(do
+                                           (store! ~begin (.position ~state))
+                                           (set! (.farthest ~state)
+                                                 (.position ~state))
+                                           (let* [~selected
+                                                   ~(compile-selection alternatives
+                                                                       0
+                                                                       (len alternatives)
+                                                                       parser
+                                                                       state
+                                                                       rules)]
+                                             (if (< ~selected 0)
+                                                 (if (= (.fatal ~state)
+                                                        experiments.parser-generator.runtime.OK)
+                                                     (set! (.fatal ~state)
+                                                           experiments.parser-generator.runtime.SYNTAX)
+                                                     0)
+                                                 ~(compile-metadata alternatives
+                                                                    0
+                                                                    (len alternatives)
+                                                                    selected
+                                                                    kind
+                                                                    flags
+                                                                    emitted))))]
+                    `(do
+                       
+                       (defn* ~name :inline (Always) [(~source (slice u8))
+                                    (~position i64)
+                                    (~limit i64)] (-> experiments.parser-generator.tokenizer-runtime.Lexeme)
+                         (if (or (< ~position 0) (> ~position (len ~source)))
+                             (experiments.parser-generator.tokenizer-runtime.Lexeme
+                               :ok false
+                               :eof false
+                               :kind 0
+                               :start ~position
+                               :end ~position
+                               :flags (cast u64 0)
+                               :error experiments.parser-generator.runtime.POSITION
+                               :offset ~position)
+                             (let* [(mut ~state)
+                                     (experiments.parser-generator.runtime.State
+                                       :source ~source
+                                       :position ~position
+                                       :nodes (p/cast (ptr experiments.parser-generator.runtime.Node) 0)
+                                       :count 0
+                                       :capacity 0
+                                       :farthest ~position
+                                       :fatal experiments.parser-generator.runtime.OK
+                                       :depth 0
+                                       :depth-limit ~limit)
+                                   (mut ~begin) ~position
+                                   (mut ~kind) 0
+                                   (mut ~flags) (cast u64 0)
+                                   (mut ~emitted) false]
+                               ~(if (load has-skip)
+                                   `(loop (if (or (!= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                                                  (load ~emitted)
+                                                  (>= (.position ~state) (len ~source)))
+                                              (break) ~step))
+                                   `(if (< (.position ~state) (len ~source)) ~step 0))
+                               (experiments.parser-generator.tokenizer-runtime.Lexeme
+                                 :ok (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                                 :eof
+                                   (and (= (.fatal ~state) experiments.parser-generator.runtime.OK)
+                                        (not (load ~emitted)))
+                                 :kind (load ~kind)
+                                 :start
+                                   (if (load ~emitted)
+                                       (load ~begin)
+                                       (.position ~state))
+                                 :end (.position ~state)
+                                 :flags (load ~flags)
+                                 :error (.fatal ~state)
+                                 :offset (.farthest ~state)))))
+                       ;; No cache: each goal sees the same unconsumed source.
+                       ;; Generated direct calls cannot accept native recognizers.
+                       (defn* ~peek-name [(cursor (ptr experiments.parser-generator.tokenizer-runtime.Cursor))] (-> experiments.parser-generator.tokenizer-runtime.Lexeme)
+                         (if (!= (.fatal cursor) experiments.parser-generator.runtime.OK)
+                             (experiments.parser-generator.tokenizer-runtime.failure cursor)
+                             (experiments.parser-generator.tokenizer-runtime.observe! cursor
+                                       (~name (.source cursor)
+                                          (.position cursor)
+                                          (.limit cursor)))))
+                       (defn* ~next-name [(cursor (ptr experiments.parser-generator.tokenizer-runtime.Cursor))] (-> experiments.parser-generator.tokenizer-runtime.Lexeme)
+                         (let* [item (~peek-name cursor)]
+                           (if (.ok item)
+                               (if (.eof item)
+                                   (do (set! (.position cursor) (.end item)) true)
+                                   (experiments.parser-generator.tokenizer-runtime.advance-to! cursor (.end item)))
+                               false)
+                           item))
+                       (defn* ~scan-name [(source (slice u8))
+                                         (position i64)
+                                         (tokens (ptr experiments.parser-generator.tokenizer-runtime.Token))
+                                         (capacity i64)
+                                         (limit i64)] (-> experiments.parser-generator.tokenizer-runtime.ScanResult)
+                         (cond (or (< position 0) (> position (len source)))
+                                 (experiments.parser-generator.tokenizer-runtime.ScanResult
+                                   :ok false
+                                   :consumed position
+                                   :count 0
+                                   :error experiments.parser-generator.runtime.POSITION
+                                   :offset position
+                                   :trailing-flags (cast u64 0))
+                               (< capacity 0)
+                                 (experiments.parser-generator.tokenizer-runtime.ScanResult
+                                   :ok false
+                                   :consumed position
+                                   :count 0
+                                   :error experiments.parser-generator.runtime.CAPACITY
+                                   :offset position
+                                   :trailing-flags (cast u64 0))
+                               :else
+                                 (let* [(mut at) position
+                                       (mut count) 0
+                                       (mut error) experiments.parser-generator.runtime.OK
+                                       (mut offset) position
+                                       (mut trailing) (cast u64 0)]
+                                   (loop (let* [item
+                                                 (~name source (load at) limit)]
+                                           (cond (not (.ok item))
+                                                   (do
+                                                     (store! at (.end item))
+                                                     (store! error
+                                                             (.error item))
+                                                     (store! offset
+                                                             (.offset item))
+                                                     (store! trailing
+                                                             (.flags item))
+                                                     (break))
+                                                 (.eof item)
+                                                   (do
+                                                     (store! at (.end item))
+                                                     (store! trailing
+                                                             (.flags item))
+                                                     (break))
+                                                 (>= (load count) capacity)
+                                                   (do
+                                                     (store! at (.start item))
+                                                     (store! error
+                                                             experiments.parser-generator.runtime.CAPACITY)
+                                                     (store! offset
+                                                             (.start item))
+                                                     (store! trailing
+                                                             (.flags item))
+                                                     (break))
+                                                 :else
+                                                   (do
+                                                     (store! (p/index tokens
+                                                                      (load count))
+                                                             (experiments.parser-generator.tokenizer-runtime.Token
+                                                               :kind
+                                                                 (.kind item)
+                                                               :start
+                                                                 (.start item)
+                                                               :end (.end item)
+                                                               :flags
+                                                                 (.flags item)))
+                                                     (set! count
+                                                           (+ (load count) 1))
+                                                     (store! at (.end item))))))
+                                   (experiments.parser-generator.tokenizer-runtime.ScanResult
+                                     :ok (= (load error) experiments.parser-generator.runtime.OK)
+                                     :consumed (load at)
+                                     :count (load count)
+                                     :error (load error)
+                                     :offset (load offset)
+                                     :trailing-flags (load trailing)))))))))
+
+;; Multiple lexical goals can share one rule graph while retaining their own
+;; ordering, token kinds and trivia flags. Every alternative is grammar data.
+(defn* valid-goals? [(goals Code) (rules Code)] (-> bool)
+  (if (not (and (p/code-vector? goals) (> (len goals) 0)))
+    (do (generator/reject goals "lexer goals must be a nonempty vector of [NAME ALTERNATIVES]") false)
+    (let* [(mut i) 0 (mut valid) true]
+      (loop (if (or (>= (load i) (len goals)) (not (load valid))) (break)
+        (let* [goal (get goals (load i))]
+          (if (not (and (p/code-vector? goal) (= (len goal) 2) (p/code-sym? (get goal 0))))
+            (do (generator/reject goal "lexer goal must be [NAME ALTERNATIVES]") (store! valid false))
+            (do
+              (if (not (valid-alternatives? (get goal 1) rules)) (store! valid false) 0)
+              (let* [(mut j) 0]
+                (loop (if (>= (load j) (load i)) (break)
+                  (do (if (= (p/code-sym (get goal 0)) (p/code-sym (get (get goals (load j)) 0)))
+                        (do (generator/reject (get goal 0) "duplicate lexer goal name") (store! valid false)) 0)
+                      (set! j (+ (load j) 1))))))))
+          (set! i (+ (load i) 1))))) (load valid))))
+
+(defn* source-rule-shape? [(source-rules Code)] (-> bool)
+  (and (p/code-vector? source-rules) (> (len source-rules) 0)
+                (p/code-list? (get source-rules 0)) (= (len (get source-rules 0)) 2)
+                (p/code-sym? (get (get source-rules 0) 0))))
+
+(defn* define-lexers [(goals Code) (source-rules Code)] (-> Code)
+  (if (not (source-rule-shape? source-rules))
+    (do (generator/reject source-rules "define-lexers expects GOALS [(RULE EXPRESSION) ...]") `(do))
+    (let* [start (get (get source-rules 0) 0)]
+      (if (not (generator/validate-rule-set source-rules start)) `(do)
+        (if (not (valid-goals? goals source-rules)) `(do)
+          (let* [roots (p/code-list-new) definitions (p/code-list-new)
+                parser (p/fresh-identifier "lexer-recognizer") (mut i) 0]
+            (loop (if (>= (load i) (len goals)) (break)
+              (let* [alternatives (get (get goals (load i)) 1) (mut j) 0]
+                (loop (if (>= (load j) (len alternatives)) (break)
+                  (let* [entry (get alternatives (load j))]
+                    (p/code-list-push! roots (get entry (if (symbol? (get entry 0) "emit") 2 1)))
+                    (set! j (+ (load j) 1)))))
+                (set! i (+ (load i) 1)))))
+            (let* [selected `[~@(p/code-list-done roots)]
+                  reachable (generator/reachable-flags source-rules selected)
+                  ;; Selection guards and recognition share this exact graph.
+                  rules (generator/lower-selected-rules source-rules reachable)]
+              (set! i 0)
+              (loop (if (>= (load i) (len goals)) (break)
+                (let* [goal (get goals (load i))]
+                  (p/code-list-push! definitions (compile-lexer-goal (get goal 0) parser rules (get goal 1)))
+                  (set! i (+ (load i) 1)))))
+              `(do ~(generator/compile-lowered-parser-roots parser (get selected 0) rules false selected reachable)
+                   ~@(p/code-list-done definitions)))))))))
+
+(defn* define-lexer [(name Code) (source-rules Code) (alternatives Code)] (-> Code)
+  (if (not (and (p/code-sym? name) (source-rule-shape? source-rules)))
+    (do (generator/reject name "define-lexer expects NAME [(RULE EXPRESSION) ...] ALTERNATIVES") `(do))
+    (define-lexers `[[~name ~alternatives]] source-rules)))

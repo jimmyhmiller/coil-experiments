@@ -1,0 +1,163 @@
+(module experiments.parser-generator.byte-simd)
+(import "coil.primitive" :as p)
+(import "coil.simd" :as v)
+
+;; Finite byte-set planning only: no tokens, encodings, or frontend rules.
+(defn* key [(members (ptr u8))] (-> Code)
+  (let* [bytes (p/code-list-new) (mut group) 0]
+    (loop (if (>= (load group) 32) (break)
+      (let* [(mut bits) 0 (mut bit) 0]
+        (loop (if (>= (load bit) 8) (break)
+          (do (if (!= (load (p/index members (+ (* (load group) 8) (load bit)))) (cast u8 0))
+                (set! bits (p/ior (load bits) (p/ishl 1 (load bit)))) 0)
+              (set! bit (+ (load bit) 1)))))
+        (p/code-list-push! bytes `~(load bits)) (set! group (+ (load group) 1)))))
+    (p/bytes->str `[~@(p/code-list-done bytes)])))
+
+;; Plan = [mode, ranges, tables]. Zero uses at most three cheap intervals.
+;; One/two use exact nibble tables. Every possible byte set fits two pairs.
+(defn* class-plan [(members (ptr u8))] (-> Code)
+  (let* [ranges (p/code-list-new) (mut start) -1 (mut at) 0 (mut cost) 0]
+    (loop (if (> (load at) 256) (break)
+      (do (if (and (< (load at) 256) (!= (load (p/index members (load at))) (cast u8 0)))
+            (if (< (load start) 0) (set! start (load at)) 0)
+            (if (>= (load start) 0)
+              (do (p/code-list-push! ranges `[~(load start) ~(- (load at) 1)])
+                  (set! cost (+ (load cost) (if (= (load start) (- (load at) 1)) 2 4)))
+                  (set! start -1)) 0))
+          (set! at (+ (load at) 1)))))
+    (let* [rs (p/code-list-done ranges)]
+      (if (<= (load cost) 6) `[0 [~@rs] []]
+        (let* [patterns (p/cast (ptr u64) (p/alloc-stack (array u64 16)))
+              ids (p/cast (ptr i64) (p/alloc-stack (array i64 16)))
+              (mut count) 0 (mut row) 0 tables (p/code-list-new)]
+          (loop (if (>= (load row) 16) (break)
+            (let* [(mut pattern) (cast u64 0) (mut col) 0 (mut id) -1 (mut i) 0]
+              (loop (if (>= (load col) 16) (break)
+                (do (if (!= (load (p/index members (+ (* (load row) 16) (load col)))) (cast u8 0))
+                      (set! pattern (p/ior (load pattern) (p/ishl (cast u64 1) (cast u64 (load col))))) 0)
+                    (set! col (+ (load col) 1)))))
+              (if (!= (load pattern) (cast u64 0))
+                (do (loop (if (>= (load i) (load count)) (break)
+                      (do (if (= (load (p/index patterns (load i))) (load pattern)) (set! id (load i)) 0)
+                          (set! i (+ (load i) 1)))))
+                    (if (< (load id) 0)
+                      (do (set! id (load count)) (store! (p/index patterns (load count)) (load pattern))
+                          (set! count (+ (load count) 1))) 0)) 0)
+              (store! (p/index ids (load row)) (load id)) (set! row (+ (load row) 1)))))
+          (let* [(mut bank) 0]
+            (loop (if (>= (* (load bank) 8) (load count)) (break)
+              (let* [low (p/code-list-new) high (p/code-list-new) (mut col) 0]
+                (loop (if (>= (load col) 16) (break)
+                  (let* [(mut bits) 0 (mut bit) 0]
+                    (loop (if (or (>= (load bit) 8) (>= (+ (* (load bank) 8) (load bit)) (load count))) (break)
+                      (do (if (!= (p/iand (load (p/index patterns (+ (* (load bank) 8) (load bit))))
+                                           (p/ishl (cast u64 1) (cast u64 (load col)))) (cast u64 0))
+                            (set! bits (p/ior (load bits) (p/ishl 1 (load bit)))) 0)
+                          (set! bit (+ (load bit) 1)))))
+                    (p/code-list-push! low `~(load bits)) (set! col (+ (load col) 1)))))
+                (set! row 0)
+                (loop (if (>= (load row) 16) (break)
+                  (let* [id (load (p/index ids (load row))) base (* (load bank) 8)]
+                    (p/code-list-push! high `~(if (and (>= id base) (< id (+ base 8))) (p/ishl 1 (- id base)) 0))
+                    (set! row (+ (load row) 1)))))
+                (p/code-list-push! tables (p/bytes->str `[~@(p/code-list-done low)]))
+                (p/code-list-push! tables (p/bytes->str `[~@(p/code-list-done high)]))
+                (set! bank (+ (load bank) 1))))))
+          `[~(if (<= (load count) 8) 1 2) [] [~@(p/code-list-done tables)]])))))
+
+;; Interval descriptors contain [low, high] pairs. Table descriptors contain
+;; bitmap[32] followed by one or two [low-nibble[16], high-nibble[16]] pairs.
+(defn* descriptor [(members (ptr u8))] (-> Code)
+  (let* [plan (class-plan members) mode (p/code-int (get plan 0))
+         ranges (get plan 1) tables (get plan 2) bytes (p/code-list-new) (mut i) 0]
+    (if (= mode 0)
+      (loop (if (>= (load i) (len ranges)) (break)
+        (do (p/code-list-push! bytes (get (get ranges (load i)) 0))
+            (p/code-list-push! bytes (get (get ranges (load i)) 1))
+            (set! i (+ (load i) 1)))))
+      (let* [bitmap (p/code-str (key members))]
+        (loop (if (>= (load i) 32) (break)
+          (do (p/code-list-push! bytes `~(cast i64 (get bitmap (load i))))
+              (set! i (+ (load i) 1)))))
+        (set! i 0)
+        (loop (if (>= (load i) (len tables)) (break)
+          (let* [table (p/code-str (get tables (load i))) (mut j) 0]
+            (loop (if (>= (load j) 16) (break)
+              (do (p/code-list-push! bytes `~(cast i64 (get table (load j))))
+                  (set! j (+ (load j) 1)))))
+            (set! i (+ (load i) 1)))))))
+    `[~mode ~(len ranges) ~(p/bytes->str `[~@(p/code-list-done bytes)])]))
+
+;; All shape decisions happen here, while producing Coil Code.
+(defn* scalar-test [(mode i64) (count i64) (object Code) (byte Code)] (-> Code)
+  (if (= mode 0)
+    (let* [terms (p/code-list-new) (mut i) 0]
+      (loop (if (>= (load i) count) (break)
+        (do (p/code-list-push! terms
+              `(and (>= ~byte (load (p/index ~object ~(* 2 (load i)))))
+                    (<= ~byte (load (p/index ~object ~(+ 1 (* 2 (load i))))))))
+            (set! i (+ (load i) 1)))))
+      `(or false ~@(p/code-list-done terms)))
+    `(!= (p/iand (p/ishr (cast u64 (load (p/index ~object (p/ishr (cast i64 ~byte) 3))))
+                         (p/iand (cast u64 ~byte) (cast u64 7))) (cast u64 1)) (cast u64 0))))
+
+(defn* vector-plan [(mode i64) (count i64) (object Code) (bytes Code)] (-> Code)
+  (let* [bindings (p/code-list-new) (mut predicate) `(coil.simd.bits->mask [16] (cast u64 0)) (mut i) 0]
+    (loop (if (>= (load i) (if (= mode 0) count mode)) (break)
+      (let* [a (p/datum->syntax `class-table (p/code-str "class-table-a-" (load i)))
+            b (p/datum->syntax `class-table (p/code-str "class-table-b-" (load i)))]
+        (p/code-list-push! bindings a)
+        (p/code-list-push! bindings
+          (if (= mode 0) `(coil.simd.vsplat [u8 16] (load (p/index ~object ~(* 2 (load i)))))
+            `(coil.simd.vloadu [u8 16] (p/index ~object ~(+ 32 (* (load i) 32))))))
+        (p/code-list-push! bindings b)
+        (p/code-list-push! bindings
+          (if (= mode 0)
+            `(coil.simd.vsplat [u8 16] (p/isub (load (p/index ~object ~(+ 1 (* 2 (load i)))))
+                                       (load (p/index ~object ~(* 2 (load i))))))
+            `(coil.simd.vloadu [u8 16] (p/index ~object ~(+ 48 (* (load i) 32))))))
+        (let* [term (if (= mode 0) `(coil.simd.v<= (coil.simd.vsub ~bytes ~a) ~b)
+                      `(coil.simd.byte-nibble-class? ~bytes ~a ~b))]
+          (set! predicate (if (= (load i) 0) term `(coil.simd.vor ~(load predicate) ~term))))
+        (set! i (+ (load i) 1)))))
+    `[[~@(p/code-list-done bindings)] ~(load predicate)]))
+
+(defn* classify [(members (ptr u8)) (bytes Code)] (-> Code)
+  (let* [info (descriptor members) object (p/fresh-identifier "class-data")
+        plan (vector-plan (p/code-int (get info 0)) (p/code-int (get info 1)) object bytes)]
+    `[[~object (data ~(get info 2)) ~@(get plan 0)] ~(get plan 1)]))
+
+;; Mode/count are resolved by the metaprogram. Shared loops receive only
+;; source, position and an immutable descriptor pointer.
+(defn* kernel-body [(source Code) (position Code) (object Code) (mode i64) (count i64)] (-> Code)
+  (let* [at (p/fresh-identifier "scan-at") byte (p/fresh-identifier "scan-byte")
+         bytes (p/fresh-identifier "scan-block") rejected (p/fresh-identifier "scan-rejected")
+         finished (p/fresh-identifier "scan-finished")]
+    (let* [plan (vector-plan mode count object bytes)]
+      `(let* [(mut ~at) ~position (mut ~finished) false]
+         (if (>= (- (len ~source) (load ~at)) 16)
+           (let* [~@(get plan 0)]
+             (loop (if (< (- (len ~source) (load ~at)) 16) (break)
+               (let* [~bytes (coil.simd.vloadu [u8 16] (p/index (data ~source) (load ~at)))
+                      ~rejected (p/ixor (coil.simd.mask->bits ~(get plan 1)) (cast u64 65535))]
+                 (if (= ~rejected (cast u64 0)) (set! ~at (+ (load ~at) 16))
+                   (do (set! ~at (+ (load ~at) (cast i64 (p/ctz ~rejected))))
+                       (set! ~finished true) (break))))))) 0)
+         (if (not (load ~finished))
+           (loop (if (>= (load ~at) (len ~source)) (break)
+             (let* [~byte (get ~source (load ~at))]
+               (if ~(scalar-test mode count object byte) (set! ~at (+ (load ~at) 1)) (break))))) 0)
+         (load ~at)))))
+
+(defn* define-shape-run [(name Code) (mode i64) (count i64)] (-> Code)
+  (let* [source (p/fresh-identifier "source") position (p/fresh-identifier "position")
+         object (p/fresh-identifier "class-data")]
+    `(defn* ~name :inline (Never)
+       [(~source (slice u8)) (~position i64) (~object (ptr u8))] (-> i64)
+       ~(kernel-body source position object mode count))))
+
+(defn* define-shape-predicate [(name Code) (mode i64) (count i64)] (-> Code)
+  (let* [object (p/fresh-identifier "class-data") byte (p/fresh-identifier "byte")]
+    `(defn* ~name :inline (Always) [(~object (ptr u8)) (~byte u8)] (-> bool)
+       ~(scalar-test mode count object byte))))

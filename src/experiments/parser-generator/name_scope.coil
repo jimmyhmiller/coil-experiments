@@ -1,0 +1,213 @@
+(module experiments.parser-generator.name-scope)
+(import "coil.primitive" :as p)
+
+;; Attributed name binding, independent of source syntax and output node kinds.
+;; Keys are caller-owned canonical byte strings, retained until validation ends.
+;; Append declarations in source order: duplicate diagnostics refer to the
+;; later declaration. Record/key storage and hash workspace must not overlap.
+(const OK i64 0)
+(const CAPACITY i64 1)
+(const ARGUMENT i64 2)
+(const UNBOUND i64 3)
+(const DUPLICATE i64 4)
+(const RESERVED i64 5)
+(defstruct Scope [(parent i64) (offset i64)])
+(defstruct Name
+  [(scope i64) (namespace u64) (key (slice u8)) (offset i64)
+   (group u64) (variants u64)])
+(defstruct Registry
+  [(scopes (ptr Scope)) (scope-capacity i64) (scope-count i64)
+   (declarations (ptr Name)) (declaration-capacity i64) (declaration-count i64)
+   (references (ptr Name)) (reference-capacity i64) (reference-count i64)
+   (policies (ptr Name)) (policy-capacity i64) (policy-count i64)
+   (error i64) (offset i64)])
+(defstruct Result [(error i64) (offset i64) (subject i64)])
+
+(defn fail! [(registry (ptr Registry)) (error i64) (offset i64)] (-> i64)
+  (if (= (.error registry) OK)
+      (do (set! (.error registry) error) (set! (.offset registry) offset)) 0)
+  0)
+
+(defn valid-storage? [T] [(storage (ptr T)) (capacity i64) (count i64)] (-> bool)
+  (and (>= capacity 0) (>= count 0) (<= count capacity)
+       (or (= capacity 0) (!= (p/cast i64 storage) 0))))
+
+(defn valid-key? [(key (slice u8))] (-> bool)
+  (and (>= (len key) 0) (or (= (len key) 0) (!= (p/cast i64 (data key)) 0))))
+
+(defn valid-state? [(registry (ptr Registry))] (-> bool)
+  (and (valid-storage? (.scopes registry) (.scope-capacity registry) (.scope-count registry))
+       (valid-storage? (.declarations registry) (.declaration-capacity registry) (.declaration-count registry))
+       (valid-storage? (.references registry) (.reference-capacity registry) (.reference-count registry))
+       (valid-storage? (.policies registry) (.policy-capacity registry) (.policy-count registry))))
+
+(defn add-scope! [(registry (ptr Registry)) (parent i64) (offset i64)] (-> i64)
+  (cond (!= (.error registry) OK) -1
+        (or (not (valid-state? registry)) (< parent -1)
+            (>= parent (.scope-count registry)) (< offset 0))
+          (do (fail! registry ARGUMENT offset) -1)
+        (>= (.scope-count registry) (.scope-capacity registry))
+          (do (fail! registry CAPACITY offset) -1)
+        :else (let [id (.scope-count registry)]
+                (store! (p/index (.scopes registry) id) (Scope :parent parent :offset offset))
+                (set! (.scope-count registry) (+ id 1)) id)))
+
+(defn add-name! [(registry (ptr Registry)) (scope i64) (namespace u64)
+                 (key (slice u8)) (offset i64) (group u64) (variants u64)
+                 (reference bool) (policy bool)] (-> bool)
+  (cond (!= (.error registry) OK) false
+        (or (not (valid-state? registry)) (not (valid-key? key)) (< offset 0)
+            (and (not policy) (or (< scope 0) (>= scope (.scope-count registry)))))
+          (do (fail! registry ARGUMENT offset) false)
+        :else
+          (let [entries (if policy (.policies registry)
+                           (if reference (.references registry) (.declarations registry)))
+                count (if policy (.policy-count registry)
+                         (if reference (.reference-count registry) (.declaration-count registry)))
+                capacity (if policy (.policy-capacity registry)
+                            (if reference (.reference-capacity registry) (.declaration-capacity registry)))]
+            (if (>= count capacity) (do (fail! registry CAPACITY offset) false)
+                (do
+                  (store! (p/index entries count)
+                    (Name :scope scope :namespace namespace :key key :offset offset
+                          :group group :variants variants))
+                  (cond policy (set! (.policy-count registry) (+ count 1))
+                        reference (set! (.reference-count registry) (+ count 1))
+                        :else (set! (.declaration-count registry) (+ count 1))) true)))))
+
+(defn declare! [(registry (ptr Registry)) (scope i64) (namespace u64)
+                (key (slice u8)) (offset i64) (group u64) (variants u64)] (-> bool)
+  (add-name! registry scope namespace key offset group variants false false))
+(defn reference! [(registry (ptr Registry)) (scope i64) (namespace u64)
+                  (key (slice u8)) (offset i64)] (-> bool)
+  (add-name! registry scope namespace key offset (cast u64 0) (cast u64 0) true false))
+(defn forbid! [(registry (ptr Registry)) (namespace u64) (key (slice u8))] (-> bool)
+  (add-name! registry -1 namespace key 0 (cast u64 0) (cast u64 0) false true))
+
+(defn equal-key? [(left (slice u8)) (right (slice u8))] (-> bool)
+  (if (!= (len left) (len right)) false
+      (let [(mut index) 0 (mut same) true]
+        (loop (if (or (>= (load index) (len left)) (not (load same))) (break)
+          (do (if (!= (get left (load index)) (get right (load index))) (store! same false) 0)
+              (set! index (+ (load index) 1)))))
+        (load same))))
+
+(defn bucket [(scope i64) (namespace u64) (key (slice u8)) (capacity i64)] (-> i64)
+  (let [(mut hash) (p/ixor namespace (cast u64 (+ scope 1))) (mut index) 0]
+    (loop (if (>= (load index) (len key)) (break)
+      (do (store! hash (* (p/ixor (load hash) (cast u64 (get key (load index))))
+                          (cast u64 1099511628211)))
+          (set! index (+ (load index) 1)))))
+    (cast i64 (% (load hash) (cast u64 capacity)))))
+
+;; Return a matching slot, or the first empty slot. Probe bounds are explicit;
+;; collisions are always resolved by full canonical-key comparison.
+(defn find-slot [(registry (ptr Registry)) (slots (ptr i64)) (capacity i64)
+                 (scope i64) (namespace u64) (key (slice u8))] (-> i64)
+  (if (<= capacity 0) -1
+      (let [(mut slot) (bucket scope namespace key capacity) (mut probes) 0 (mut result) -1]
+        (loop (if (>= (load probes) capacity) (break)
+          (let [id (load (p/index slots (load slot)))]
+            (if (< id 0) (do (store! result (load slot)) (break))
+              (if (>= id (.declaration-count registry))
+                  (do (fail! registry ARGUMENT 0) (break))
+              (let [entry (load (p/index (.declarations registry) id))]
+                (if (and (= (.scope entry) scope) (= (.namespace entry) namespace)
+                         (equal-key? (.key entry) key))
+                    (do (store! result (load slot)) (break)) 0))))
+            (store! slot (if (= (+ (load slot) 1) capacity) 0 (+ (load slot) 1)))
+            (set! probes (+ (load probes) 1)))))
+        (load result))))
+
+;; Use the workspace built by successful validation; keys and records must
+;; remain alive and unchanged. Return the nearest visible declaration index.
+(defn resolve [(registry (ptr Registry)) (slots (ptr i64)) (capacity i64)
+               (origin i64) (namespace u64) (key (slice u8))] (-> i64)
+  (if (!= (.error registry) OK) -1
+    (if (or (not (valid-state? registry)) (not (valid-key? key))
+            (< origin 0) (>= origin (.scope-count registry))
+            (not (valid-storage? slots capacity 0)))
+        (do (fail! registry ARGUMENT 0) -1)
+      (let [(mut scope) origin (mut steps) 0 (mut result) -1]
+        (loop (if (< (load scope) 0) (break)
+          (if (or (>= (load scope) (.scope-count registry))
+                  (>= (load steps) (.scope-count registry)))
+              (do (fail! registry ARGUMENT 0) (break))
+              (let [slot (find-slot registry slots capacity (load scope) namespace key)]
+                (if (!= (.error registry) OK) (break) 0)
+                (if (and (>= slot 0) (>= (load (p/index slots slot)) 0))
+                    (do (store! result (load (p/index slots slot))) (break)) 0)
+                (store! scope (.parent (load (p/index (.scopes registry) (load scope)))))
+                (set! steps (+ (load steps) 1))))))
+        (load result)))))
+
+(defn consider! [(result (ptr Result)) (error i64) (offset i64) (subject i64)] (-> i64)
+  (if (or (= (.error result) OK) (< offset (.offset result)))
+      (store! result (Result :error error :offset offset :subject subject)) 0)
+  0)
+
+(defn validate! [(registry (ptr Registry)) (slots (ptr i64)) (variants (ptr u64))
+                 (capacity i64)] (-> Result)
+  (if (and (= (.error registry) OK)
+           (or (not (valid-state? registry)) (not (valid-storage? slots capacity 0))
+               (not (valid-storage? variants capacity 0))))
+      (fail! registry ARGUMENT 0) 0)
+  (let [(mut index) 0 result (p/alloc-stack Result)]
+    (store! result (Result :error OK :offset 0 :subject -1))
+    ;; Validate externally owned records before following parent links.
+    (loop (if (or (!= (.error registry) OK) (>= (load index) (.scope-count registry))) (break)
+      (let [scope (load (p/index (.scopes registry) (load index)))]
+        (if (or (< (.parent scope) -1) (>= (.parent scope) (load index)) (< (.offset scope) 0))
+            (fail! registry ARGUMENT (.offset scope)) 0)
+        (set! index (+ (load index) 1)))))
+    (store! index 0)
+    (loop (if (or (!= (.error registry) OK) (>= (load index) (.policy-count registry))) (break)
+      (let [rule (load (p/index (.policies registry) (load index)))]
+        (if (or (not (valid-key? (.key rule))) (< (.offset rule) 0))
+            (fail! registry ARGUMENT (.offset rule)) 0)
+        (set! index (+ (load index) 1)))))
+    (store! index 0)
+    (loop (if (or (!= (.error registry) OK) (>= (load index) capacity)) (break)
+      (do (store! (p/index slots (load index)) -1)
+          (store! (p/index variants (load index)) (cast u64 0))
+          (set! index (+ (load index) 1)))))
+    (store! index 0)
+    (loop (if (or (!= (.error registry) OK) (>= (load index) (.declaration-count registry))) (break)
+      (let [entry (load (p/index (.declarations registry) (load index)))]
+        (if (or (< (.scope entry) 0) (>= (.scope entry) (.scope-count registry))
+                (not (valid-key? (.key entry))) (< (.offset entry) 0))
+            (fail! registry ARGUMENT (.offset entry))
+            (let [(mut policy) 0]
+              (loop (if (or (!= (.error registry) OK) (>= (load policy) (.policy-count registry))) (break)
+                (let [rule (load (p/index (.policies registry) (load policy)))]
+                  (if (not (valid-key? (.key rule))) (fail! registry ARGUMENT (.offset rule))
+                    (if (and (= (.namespace rule) (.namespace entry)) (equal-key? (.key rule) (.key entry)))
+                        (consider! result RESERVED (.offset entry) (load index)) 0))
+                  (set! policy (+ (load policy) 1)))))
+              (if (= (.error registry) OK)
+                  (let [slot (find-slot registry slots capacity (.scope entry) (.namespace entry) (.key entry))]
+                    (if (< slot 0) (fail! registry CAPACITY (.offset entry))
+                      (let [previous (load (p/index slots slot))]
+                        (if (< previous 0)
+                            (do (store! (p/index slots slot) (load index))
+                                (store! (p/index variants slot) (.variants entry)))
+                            (let [prior (load (p/index (.declarations registry) previous))
+                                  combined (load (p/index variants slot))]
+                              (if (and (= (.group prior) (.group entry))
+                                       (!= combined (cast u64 0)) (!= (.variants entry) (cast u64 0))
+                                       (= (p/iand combined (.variants entry)) (cast u64 0)))
+                                  (store! (p/index variants slot) (p/ior combined (.variants entry)))
+                                  (consider! result DUPLICATE (.offset entry) (load index)))))))) 0)))
+        (set! index (+ (load index) 1)))))
+    (store! index 0)
+    (loop (if (or (!= (.error registry) OK) (>= (load index) (.reference-count registry))) (break)
+      (let [entry (load (p/index (.references registry) (load index)))]
+        (if (or (< (.scope entry) 0) (>= (.scope entry) (.scope-count registry))
+                (not (valid-key? (.key entry))) (< (.offset entry) 0))
+            (fail! registry ARGUMENT (.offset entry))
+            (if (< (resolve registry slots capacity (.scope entry) (.namespace entry) (.key entry)) 0)
+                (consider! result UNBOUND (.offset entry) (load index)) 0))
+        (set! index (+ (load index) 1)))))
+    (if (!= (.error registry) OK)
+        (Result :error (.error registry) :offset (.offset registry) :subject -1)
+        (load result))))

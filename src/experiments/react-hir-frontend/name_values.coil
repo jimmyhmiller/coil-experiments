@@ -1,0 +1,292 @@
+(module experiments.react-hir-frontend.name-values)
+(import "coil.primitive" :as p)
+(import "experiments.react-hir-frontend.text-value" :as text-value)
+(import "experiments.parser-generator.name-scope" :as names)
+
+(extern malloc [i64] (-> (ptr u8)))
+(extern realloc [(ptr u8) i64] (-> (ptr u8)))
+(extern free [(ptr u8)] (-> void))
+
+;; Construction/semantic storage only. No parser, cursor or recognition callbacks.
+(defstruct Context
+  [(registry (ptr names/Registry)) (source (slice u8)) (current i64) (parameters i64)
+   (slots (ptr i64)) (slot-capacity i64) (masks (ptr u64)) (mask-capacity i64)
+   (result names/Result)])
+
+(defn initialize! [(context (ptr Context)) (registry (ptr names/Registry))
+                   (source (slice u8))] (-> i64)
+  (store! registry (zeroed names/Registry))
+  (store! context (zeroed Context))
+  (set! (.registry context) registry) (set! (.source context) source)
+  (set! (.current context) -1) (set! (.parameters context) -1)
+  0)
+
+(defn error [(context (ptr Context))] (-> i64)
+  (if (or (= (p/cast i64 context) 0) (= (p/cast i64 (.registry context)) 0)) names/ARGUMENT
+      (if (!= (.error (.registry context)) names/OK)
+          (.error (.registry context)) (.error (.result context)))))
+(defn offset [(context (ptr Context))] (-> i64)
+  (if (or (= (p/cast i64 context) 0) (= (p/cast i64 (.registry context)) 0)) 0
+      (if (!= (.error (.registry context)) names/OK)
+          (.offset (.registry context)) (.offset (.result context)))))
+
+(defn grow [T] [(context (ptr Context)) (memory (ptr T)) (capacity (ptr i64))
+                (needed i64) (offset i64)] (-> (ptr T))
+  (cond (!= (error context) names/OK) (p/cast (ptr T) 0)
+        (or (< needed 0) (> needed (/ 9223372036854775807 (p/sizeof T))))
+          (do (names/fail! (.registry context) names/CAPACITY offset) (p/cast (ptr T) 0))
+        (<= needed (load capacity)) memory
+        :else
+          (let [(mut next) (if (< (load capacity) 4) 4 (load capacity))
+                maximum (/ 9223372036854775807 (p/sizeof T))]
+            (if (> (load next) maximum) (store! next needed) 0)
+            (loop (if (>= (load next) needed) (break)
+              (store! next (if (> (load next) (/ maximum 2)) needed (* (load next) 2)))))
+            (let [result (realloc (p/cast (ptr u8) memory) (* (load next) (p/sizeof T)))]
+              (if (= (p/cast i64 result) 0)
+                  (do (names/fail! (.registry context) names/CAPACITY offset) (p/cast (ptr T) 0))
+                  (do (store! capacity (load next)) (p/cast (ptr T) result)))))))
+
+(defn root! [(context (ptr Context)) (offset i64)] (-> bool)
+  (if (!= (error context) names/OK) false
+      (let [registry (.registry context)]
+        (if (= (.scope-count registry) 0)
+            (let [memory (grow context (.scopes registry) (field registry scope-capacity) 1 offset)]
+              (if (!= (p/cast i64 memory) 0)
+                  (do (set! (.scopes registry) memory)
+                      (set! (.current context) (names/add-scope! registry -1 offset))) 0)) 0)
+        (= (error context) names/OK))))
+
+;; Enter returns the parent to restore. A class grammar enters only its body;
+;; heritage expressions therefore retain the enclosing name environment.
+(defn enter! [(context (ptr Context)) (offset i64)] (-> i64)
+  (if (not (root! context offset)) -1
+      (let [registry (.registry context) parent (.current context)
+            memory (grow context (.scopes registry) (field registry scope-capacity)
+                     (+ (.scope-count registry) 1) offset)]
+        (if (!= (p/cast i64 memory) 0)
+            (do (set! (.scopes registry) memory)
+                (let [scope (names/add-scope! registry parent offset)]
+                  (if (>= scope 0) (set! (.current context) scope) 0))) 0)
+        parent)))
+
+(defn leave! [(context (ptr Context)) (parent i64)] (-> i64)
+  (if (or (= (p/cast i64 context) 0) (= (p/cast i64 (.registry context)) 0)) 0
+  (let [registry (.registry context) current (.current context)]
+    (if (or (and (= current -1) (= parent -1) (= (.scope-count registry) 0))
+            (and (>= current 0) (< current (.scope-count registry))
+                 (= (.parent (load (p/index (.scopes registry) current))) parent)))
+        (set! (.current context) parent)
+        (if (= (error context) names/OK) (names/fail! registry names/ARGUMENT 0) 0))))
+  0)
+
+(defn hex [(byte u8)] (-> i64)
+  (cond (and (>= byte (cast u8 48)) (<= byte (cast u8 57))) (- (cast i64 byte) 48)
+        (and (>= byte (cast u8 65)) (<= byte (cast u8 70))) (- (cast i64 byte) 55)
+        (and (>= byte (cast u8 97)) (<= byte (cast u8 102))) (- (cast i64 byte) 87)
+        :else -1))
+
+;; Decode the value of an already recognized IdentifierName. Raw UTF-8 bytes
+;; remain unchanged; Unicode escapes become canonical UTF-8. Bounds and escape
+;; checks are defensive value-decoder checks, not a source-token recognizer.
+(defn canonical! [(context (ptr Context)) (start i64) (end i64)] (-> (slice u8))
+  (if (!= (error context) names/OK) (slice::new [u8] (p/cast (ptr u8) 0) 0)
+  (let [registry (.registry context) source (.source context)]
+    (if (or (< start 0) (<= end start) (> end (len source)))
+        (do (names/fail! registry names/ARGUMENT start) (slice::new [u8] (p/cast (ptr u8) 0) 0))
+        (let [target (malloc (- end start)) (mut at) start (mut count) 0]
+          (if (= (p/cast i64 target) 0) (names/fail! registry names/CAPACITY start) 0)
+          (loop (if (or (!= (.error registry) names/OK) (>= (load at) end)) (break)
+            (let [byte (get source (load at))]
+              (if (!= byte (cast u8 92))
+                  (do (store! (p/index target (load count)) byte)
+                      (set! count (+ (load count) 1)) (set! at (+ (load at) 1)))
+                  (do
+                    (set! at (+ (load at) 1))
+                    (if (or (>= (load at) end) (!= (get source (load at)) (cast u8 117)))
+                        (names/fail! registry names/ARGUMENT start)
+                        (do
+                          (set! at (+ (load at) 1))
+                          (let [braced (and (< (load at) end) (= (get source (load at)) (cast u8 123)))
+                                (mut scalar) (cast u32 0) (mut digits) 0]
+                            (if braced (set! at (+ (load at) 1)) 0)
+                            (loop (if (or (>= (load at) end) (!= (.error registry) names/OK)
+                                          (and (not braced) (= (load digits) 4))
+                                          (and braced (= (get source (load at)) (cast u8 125)))) (break)
+                              (let [digit (hex (get source (load at)))]
+                                (if (or (< digit 0) (> (load scalar) (cast u32 69631)))
+                                    (names/fail! registry names/ARGUMENT start)
+                                    (do (store! scalar (+ (* (load scalar) (cast u32 16)) (cast u32 digit)))
+                                        (set! digits (+ (load digits) 1))
+                                        (set! at (+ (load at) 1)))))))
+                            (if (or (= (load digits) 0)
+                                    (and (not braced) (!= (load digits) 4))
+                                    (and braced (or (>= (load at) end)
+                                                    (!= (get source (load at)) (cast u8 125))))
+                                    (> (load scalar) (cast u32 1114111))
+                                    (and (>= (load scalar) (cast u32 55296)) (<= (load scalar) (cast u32 57343))))
+                                (names/fail! registry names/ARGUMENT start)
+                                (if (= (.error registry) names/OK)
+                                    (let [scalar (load scalar)
+                                          width (cond (< scalar (cast u32 128)) 1
+                                                      (< scalar (cast u32 2048)) 2
+                                                      (< scalar (cast u32 65536)) 3 :else 4)]
+                                      (if (> (+ (load count) width) (- end start))
+                                          (names/fail! registry names/CAPACITY start)
+                                          (do
+                                            (if (= width 1) (store! (p/index target (load count)) (cast u8 scalar))
+                                                (do
+                                                  (store! (p/index target (load count))
+                                                    (cast u8 (p/ior (if (= width 2) (cast u32 192)
+                                                                      (if (= width 3) (cast u32 224) (cast u32 240)))
+                                                               (p/ishr scalar (cast u32 (* (- width 1) 6))))))
+                                                  (let [(mut byte-index) 1]
+                                                    (loop (if (>= (load byte-index) width) (break)
+                                                      (do (store! (p/index target (+ (load count) (load byte-index)))
+                                                              (cast u8 (p/ior (cast u32 128)
+                                                                (p/iand (p/ishr scalar (cast u32 (* (- (- width 1) (load byte-index)) 6))) (cast u32 63)))))
+                                                          (set! byte-index (+ (load byte-index) 1))))))))
+                                            (set! count (+ (load count) width))
+                                            (if braced (set! at (+ (load at) 1)) 0)))) 0))))))))))
+          (if (!= (.error registry) names/OK)
+              (do (free target) (slice::new [u8] (p/cast (ptr u8) 0) 0))
+              (slice::new [u8] target (load count))))))))
+
+(defn add-in-scope! [(context (ptr Context)) (scope i64) (namespace u64) (start i64) (end i64)
+            (offset i64) (group u64) (variants u64) (reference bool)] (-> i64)
+  (if (root! context offset)
+      (let [registry (.registry context)
+            memory (if reference
+                       (grow context (.references registry) (field registry reference-capacity)
+                         (+ (.reference-count registry) 1) offset)
+                       (grow context (.declarations registry) (field registry declaration-capacity)
+                         (+ (.declaration-count registry) 1) offset))]
+        (if (!= (p/cast i64 memory) 0)
+            (do (if reference (set! (.references registry) memory) (set! (.declarations registry) memory))
+                (let [key (canonical! context start end)]
+                  (if (= (error context) names/OK)
+                      (if (not (names/add-name! registry scope namespace key offset group variants reference false))
+                          (free (data key)) 0) 0))) 0)) 0)
+  0)
+
+(defn add! [(context (ptr Context)) (namespace u64) (start i64) (end i64)
+            (offset i64) (group u64) (variants u64) (reference bool)] (-> i64)
+  (if (root! context offset)
+    (add-in-scope! context (.current context) namespace start end offset group variants reference) 0))
+
+;; Parameter names form a semantic set, separate from lexical/private scopes.
+;; A function suspends its parent's parameter phase for its complete body.
+(const PARAMETER-NAMESPACE u64 3)
+(defn enter-parameters! [(context (ptr Context)) (offset i64)] (-> i64)
+  (if (= (p/cast i64 context) 0) -1
+  (let [parent (.parameters context)]
+    (set! (.parameters context) -1)
+    (if (root! context offset)
+      (let [registry (.registry context)
+            memory (grow context (.scopes registry) (field registry scope-capacity)
+                     (+ (.scope-count registry) 1) offset)]
+        (if (!= (p/cast i64 memory) 0)
+          (do (set! (.scopes registry) memory)
+              (set! (.parameters context) (names/add-scope! registry (.current context) offset))) 0)) 0)
+    parent)))
+(defn suspend-parameters! [(context (ptr Context))] (-> i64)
+  (if (= (p/cast i64 context) 0) -1
+    (let [parent (.parameters context)] (set! (.parameters context) -1) parent)))
+(defn restore-parameters! [(context (ptr Context)) (parent i64)] (-> i64)
+  (if (!= (p/cast i64 context) 0) (set! (.parameters context) parent) 0) 0)
+(defn add-parameter! [(context (ptr Context)) (start i64) (end i64)] (-> i64)
+  (if (and (!= (p/cast i64 context) 0) (>= (.parameters context) 0))
+    (add-in-scope! context (.parameters context) PARAMETER-NAMESPACE start end start (cast u64 0) (cast u64 0) false) 0))
+
+(defn forbid! [(context (ptr Context)) (namespace u64) (key (slice u8))] (-> i64)
+  (if (= (error context) names/OK)
+      (if (not (names/valid-key? key)) (names/fail! (.registry context) names/ARGUMENT 0)
+      (let [registry (.registry context)
+            memory (grow context (.policies registry) (field registry policy-capacity)
+                     (+ (.policy-count registry) 1) 0)]
+        (if (!= (p/cast i64 memory) 0)
+            (let [copy (malloc (if (= (len key) 0) 1 (len key))) (mut index) 0]
+              (set! (.policies registry) memory)
+              (if (= (p/cast i64 copy) 0) (names/fail! registry names/CAPACITY 0)
+                  (do
+                    (loop (if (>= (load index) (len key)) (break)
+                      (do (store! (p/index copy (load index)) (get key (load index)))
+                          (set! index (+ (load index) 1)))))
+                    (if (not (names/forbid! registry namespace (slice::new [u8] copy (len key)))) (free copy) 0)))) 0))) 0)
+  0)
+
+(defn validate! [(context (ptr Context))] (-> i64)
+  (if (= (error context) names/OK)
+      (let [registry (.registry context)]
+        (if (or (and (= (.scope-count registry) 0) (!= (.current context) -1))
+                (and (> (.scope-count registry) 0) (!= (.current context) 0)))
+            (names/fail! registry names/ARGUMENT 0)
+            (let [needed (if (= (.declaration-count registry) 0) 0 (+ (* (.declaration-count registry) 2) 1))
+                  slots (grow context (.slots context) (field context slot-capacity) needed 0)]
+              (if (or (= needed 0) (!= (p/cast i64 slots) 0))
+                  (do (set! (.slots context) slots)
+                      (let [masks (grow context (.masks context) (field context mask-capacity) needed 0)]
+                        (if (or (= needed 0) (!= (p/cast i64 masks) 0))
+                            (do (set! (.masks context) masks)
+                                (set! (.result context) (names/validate! registry slots masks needed))) 0))) 0)))) 0)
+  0)
+
+(defn destroy! [(context (ptr Context))] (-> i64)
+  (if (or (= (p/cast i64 context) 0) (= (p/cast i64 (.registry context)) 0)) 0
+  (let [registry (.registry context) (mut kind) 0]
+    (loop (if (>= (load kind) 3) (break)
+      (let [entries (cond (= (load kind) 0) (.declarations registry)
+                          (= (load kind) 1) (.references registry) :else (.policies registry))
+            count (cond (= (load kind) 0) (.declaration-count registry)
+                        (= (load kind) 1) (.reference-count registry) :else (.policy-count registry))
+            (mut index) 0]
+        (loop (if (>= (load index) count) (break)
+          (do (free (data (.key (load (p/index entries (load index))))))
+              (set! index (+ (load index) 1)))))
+        (free (p/cast (ptr u8) entries)) (set! kind (+ (load kind) 1)))))
+    (free (p/cast (ptr u8) (.scopes registry)))
+    (free (p/cast (ptr u8) (.slots context))) (free (p/cast (ptr u8) (.masks context)))
+    (store! registry (zeroed names/Registry)) (store! context (zeroed Context))))
+  0)
+
+;; Takes ownership of a canonical semantic key, including an empty key. The
+;; registry owns accepted keys until destroy!; every failure releases its key.
+(defn add-owned! [(context (ptr Context)) (namespace u64) (key (slice u8)) (offset i64)] (-> i64)
+  (let [(mut retained) false]
+    (if (root! context offset)
+      (let [registry (.registry context)
+            memory (grow context (.declarations registry) (field registry declaration-capacity)
+                     (+ (.declaration-count registry) 1) offset)]
+        (if (!= (p/cast i64 memory) 0)
+          (do (set! (.declarations registry) memory)
+              (store! retained (names/declare! registry (.current context) namespace key offset (cast u64 0) (cast u64 0)))) 0)) 0)
+    (if (not (load retained)) (free (data key)) 0)) 0)
+
+;; Key identity uses UTF-16 code units, so raw supplementary characters and
+;; escaped surrogate pairs compare equally; embedded NUL and lone surrogates
+;; retain their exact semantic value. Recognition already established bounds.
+(defn add-text! [(context (ptr Context)) (namespace u64) (start i64) (end i64)
+                 (quoted bool) (offset i64)] (-> i64)
+  (if (!= (error context) names/OK) 0
+    (if (or (< start 0) (< end start) (> end (len (.source context)))
+            (> (- end start) (/ 9223372036854775807 2)))
+      (names/fail! (.registry context) names/ARGUMENT offset)
+      (let [capacity (* (- end start) 2)
+            memory (if (= capacity 0) (p/cast (ptr u8) 0) (malloc capacity))]
+        (if (and (> capacity 0) (= (p/cast i64 memory) 0))
+          (names/fail! (.registry context) names/CAPACITY offset)
+          (let [(mut state) (text-value/cursor (.source context) start end (not quoted)) (mut count) 0]
+            (loop
+              (let [unit (text-value/next! (mut state))]
+                (if (not (.valid unit))
+                  (do (names/fail! (.registry context) names/ARGUMENT offset) (break))
+                  (if (not (.present unit)) (break)
+                    (if (> (+ (load count) 2) capacity)
+                      (do (names/fail! (.registry context) names/ARGUMENT offset) (break))
+                      (do
+                        (store! (p/index memory (load count)) (cast u8 (p/iand (.value unit) (cast u16 255))))
+                        (store! (p/index memory (+ (load count) 1)) (cast u8 (p/ishr (.value unit) (cast u16 8))))
+                        (set! count (+ (load count) 2))))))))
+            (if (= (error context) names/OK)
+              (add-owned! context namespace (slice::new [u8] memory (load count)) offset)
+              (do (free memory) 0))))))))

@@ -17,7 +17,17 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Match Oxc's own release profile, including whole-program optimization.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = false
+panic = "abort"
+
 [dependencies]
+
 oxc_allocator = { path = "$oxc_dir/crates/oxc_allocator" }
 oxc_parser = { path = "$oxc_dir/crates/oxc_parser" }
 oxc_semantic = { path = "$oxc_dir/crates/oxc_semantic", features = ["cfg"] }
@@ -25,4 +35,4 @@ oxc_span = { path = "$oxc_dir/crates/oxc_span" }
 EOF
 
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$project_dir/target/oxc-parser-benchmark} \
-  cargo run --release --quiet --manifest-path "$scratch_dir/Cargo.toml"
+  cargo run --release --quiet --manifest-path "$scratch_dir/Cargo.toml" -- "$@"

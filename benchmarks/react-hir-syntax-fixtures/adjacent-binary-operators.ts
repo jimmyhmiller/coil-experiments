@@ -1,0 +1,9 @@
+const multiply=2*3;
+const less=1<2;
+const greater=3>2;
+const left=1<<2;
+const right=8>>1;
+const unsigned=8>>>1;
+const power=2**3;
+const equal=1==2;
+const strict=1===2;
