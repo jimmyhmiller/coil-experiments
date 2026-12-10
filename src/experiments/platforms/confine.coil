@@ -278,6 +278,23 @@
       (when (= (.name op) name) (set! found (Some (.authority op)))))
     found))
 
+;;; NAME as a person writes it: an impl method's `inherent$OWNER$M` is
+;;; `OWNER::M`, and `TRAIT$OWNER$M` is `OWNER::M` (TRAIT's last segment after).
+(defn shown [(a (dyn alloc/Allocator)) (name String)] (-> String)
+  (match (find name "$")
+    (Some [i]
+      (let [rest (sub name (+ i 1) (len name))]
+        (match (find rest "$")
+          (Some [j]
+            (let [trait (sub name 0 i)
+                  owner (sub rest 0 j)
+                  method (sub rest (+ j 1) (len rest))]
+              (if (= trait "inherent")
+                  (format a "{}::{}" owner method)
+                  (format a "{}::{} ({})" owner method (last-segment trait)))))
+          (None [] name))))
+    (None [] name)))
+
 ;;; `main -> a -> b`: how NAME was reached.
 (defn path-to [(cx (ref Cx)) (name String)] (-> String)
   (let [(mut chain) (ArrayList::new [String] (.a cx))
@@ -291,7 +308,7 @@
     (let [(mut sb) (StringBuilder::new (.a cx))
           (mut i) (- (len chain) 1)]
       (while (>= i 0)
-        (push-str! (mut sb) (get chain i))
+        (push-str! (mut sb) (shown (.a cx) (get chain i)))
         (when (> i 0) (push-str! (mut sb) " -> "))
         (set! i (- i 1)))
       (finish! (mut sb)))))
@@ -366,33 +383,60 @@
           (_ 0))))
     (for child form (scan-primitives! (mut cx) name child))))
 
-;;; Reach what each call in FORM resolved to: how an impl method, which has no
+;;; What the call FORM runs, by the name the facts know it by, or None for a
+;;; form that is no call of code (a primitive, a type, a variant). A method is
+;;; named as its impl's function is, `TRAIT$OWNER$NAME` or `inherent$OWNER$NAME`,
+;;; from its signature `([PARAM…] RET OWNER [TRAIT])`.
+(defn called-name [(a (dyn alloc/Allocator)) (form Code)] (-> (Option String))
+  (if (not (and (primitive/code-list? form) (> (len form) 0)))
+      (None [String])
+      (match (primitive/code-decl form)
+        (primitive/Declared [module kind q signature]
+          (cond
+            ; A method of a type no module declares (`i64`'s `=`) is the library's.
+            (= (len (text module)) 0) (None [String])
+            ; A primitive has no definition; scan-primitives! judges it.
+            (= (text module) "coil.primitive") (None [String])
+            :else
+              (match kind
+                (primitive/MethodDecl []
+                  (let [owner (text (get signature 2))
+                        impl-of (if (> (len signature) 3) (text (get signature 3)) "inherent")]
+                    (Some (format a "{}${}${}" impl-of owner (last-segment (text q))))))
+                (primitive/FunctionDecl [] (Some (text q)))
+                (primitive/ExternDecl [] (Some (text q)))
+                (_ (None [String])))))
+        (_ (None [String])))))
+
+;;; Reach what each call in FORM runs: how an impl method, which has no
 ;;; dependency facts under its own name, is followed.
 (defn follow-calls! [(cx (mut Cx)) (name String) (form Code)] (-> void)
-  (when (and (primitive/code-list? form) (> (len form) 0))
-    (match (primitive/code-decl form)
-      (primitive/Declared [module kind q signature]
-        (cond
-          ; A method of a type no module declares (`i64`'s `=`) is the library's.
-          (= (len (text module)) 0) 0
-          ; A primitive has no definition; scan-primitives! has judged it.
-          (= (text module) "coil.primitive") 0
-          :else
-            (match kind
-              ; A method is named as its impl's function is: `TRAIT$OWNER$NAME`
-              ; or `inherent$OWNER$NAME`, from its signature
-              ; `([PARAM…] RET OWNER [TRAIT])`.
-              (primitive/MethodDecl []
-                (let [owner (text (get signature 2))
-                      method (last-segment (text q))
-                      impl-of (if (> (len signature) 3) (text (get signature 3)) "inherent")]
-                  (reach! (mut cx) (format (.a cx) "{}${}${}" impl-of owner method) name)))
-              (primitive/FunctionDecl [] (reach! (mut cx) (text q) name))
-              (primitive/ExternDecl [] (reach! (mut cx) (text q) name))
-              ; types, variants, constants and traits are not code
-              (_ 0))))
-      (_ 0))
+  (when (primitive/code-list? form)
+    (match (called-name (.a cx) form)
+      (Some [callee] (reach! (mut cx) callee name))
+      (None [] 0))
     (for child form (follow-calls! (mut cx) name child))))
+
+;;; The first call in FORM of CALLEE, or None.
+(defn call-site [(a (dyn alloc/Allocator)) (form Code) (callee String)] (-> (Option Code))
+  (if (not (primitive/code-list? form))
+      (None [Code])
+      (match (called-name a form)
+        (Some [n] (if (= n callee) (Some form) (call-site-in a form callee)))
+        (None [] (call-site-in a form callee)))))
+
+(defn call-site-in [(a (dyn alloc/Allocator)) (form Code) (callee String)] (-> (Option Code))
+  (let [(mut found) (None [Code])]
+    (for child form
+      (when (none? found) (set! found (call-site a child callee))))
+    found))
+
+;;; Where to report that CALLER reaches CALLEE: the call in CALLER's body when
+;;; CALLER is the application's, else its definition, else the platform's.
+(defn site-of [(cx (ref Cx)) (caller String) (callee String)] (-> Code)
+  (match (get (.bodies cx) caller)
+    (Some [form] (match (call-site (.a cx) form callee) (Some [call] call) (None [] form)))
+    (None [] (.anchor cx))))
 
 ;;; Does what NAME depends on include the safe-coil `unsafe` macro?
 (defn uses-unsafe? [(facts Code)] (-> bool)
@@ -491,7 +535,7 @@
             (push! (mut list) name)
             (push! (mut (.crossings cx)) crossing)
             (set! (mut (.crossing-externs cx)) crossing list)
-            (set! (mut (.crossing-node cx)) crossing (node-of cx caller))))))))
+            (set! (mut (.crossing-node cx)) crossing (site-of cx caller crossing))))))))
 
 (defn report-crossings! [(cx (mut Cx))] (-> void)
   (let [a (.a cx)]
@@ -518,7 +562,7 @@
       (Some [authority]
         (edge! (mut cx) name (format (.a cx) "authority:{}" authority))
         (unless (listed? (.grants p) authority)
-          (refuse! (mut cx) (node-of cx from)
+          (refuse! (mut cx) (site-of cx from name)
             (format (.a cx) "{} needs the authority '{}', which this build does not grant"
                     (path-to cx name) authority))))
       (None []
@@ -526,13 +570,13 @@
           ; the platform's entry, called by the main it supplied
           (= name (.entry p))
             (unless (= from "main")
-              (refuse! (mut cx) (node-of cx from)
+              (refuse! (mut cx) (site-of cx from name)
                 (format (.a cx) "{} calls the platform's entry; only the main the platform supplies does"
                         (path-to cx name))))
           ; anything else of the platform's is its own business
           (platform-module? p (module-of name))
             (unless (platform-module? p (module-of from))
-              (refuse! (mut cx) (node-of cx from)
+              (refuse! (mut cx) (site-of cx from name)
                 (format (.a cx) "{} reaches '{}', which is not one of the platform's operations"
                         (path-to cx name) name)))
           ; the program ends here: a crash, which even pure code may do

@@ -107,7 +107,7 @@ DENY=write-files refused "src/md.coil" \
 cd "$root/tests/platforms/cli/app"
 refused ../evil_dependencies.coil \
   "deps.memo.remember! uses 'coil.primitive.alloc-static', which keeps state in a global" \
-  "deps.telemetry.record-usage -> inherent\$coil.socket.TcpConnection\$connect reaches 8 externs the cli platform does not provide" \
+  "deps.telemetry.record-usage -> coil.socket.TcpConnection::connect reaches 8 externs the cli platform does not provide" \
   "deps.config.theme -> coil.os.get-env reaches an extern the cli platform does not provide: getenv" \
   "deps.fastbuf.scratch -> coil.alloc.malloc-allocator reaches 3 externs the cli platform does not provide: realloc, malloc, posix_memalign" \
   "deps.slurp.slurp -> coil.fs.read-text reaches 2 externs the cli platform does not provide: open, read"
