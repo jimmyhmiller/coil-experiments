@@ -1,0 +1,287 @@
+(module markdown.render)
+
+;;; Markdown to HTML, as a pure function: text in, text out, memory from the
+;;; allocator it is given. It imports no platform and can do nothing else, so
+;;; every platform's applications can use it, and the platform checker reports
+;;; each of its functions as reaching nothing.
+;;;
+;;; Blocks: `#` to `######` headings, paragraphs, `-`/`*` and `1.` lists, `>`
+;;; quotes, fenced code (```lang), and `---` rules. Inline: `code`, **strong**,
+;;; *emphasis*, and [links](url). Everything else is text, escaped.
+
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :use [StringBuilder format])
+
+(export render word-count Summary summarize)
+
+(defn byte [(s String) (i i64)] (-> i64) (cast i64 (get s i)))
+
+(defn space? [(b i64)] (-> bool) (or (= b 32) (= b 9)))
+(defn digit? [(b i64)] (-> bool) (and (>= b 48) (<= b 57)))
+
+;;; Where the byte B next appears in S from FROM, before HI; -1 when it does not.
+(defn find-byte [(s String) (b i64) (from i64) (hi i64)] (-> i64)
+  (let [(mut at) -1 (mut i) from]
+    (while (and (< i hi) (< at 0))
+      (when (= (byte s i) b) (set! at i))
+      (set! i (+ i 1)))
+    at))
+
+;;; Where `**` next appears in S from FROM, before HI; -1 when it does not.
+(defn find-double [(s String) (b i64) (from i64) (hi i64)] (-> i64)
+  (let [(mut at) -1 (mut i) from]
+    (while (and (< (+ i 1) hi) (< at 0))
+      (when (and (= (byte s i) b) (= (byte s (+ i 1)) b)) (set! at i))
+      (set! i (+ i 1)))
+    at))
+
+; ---- inline ---------------------------------------------------------------------
+
+;;; S[LO, HI) with `&`, `<`, `>` and `"` escaped, onto OUT.
+(defn escape! [(out (mut StringBuilder)) (s String) (lo i64) (hi i64)] (-> void)
+  (let [(mut start) lo]
+    (for [i lo hi]
+      (let [b (byte s i)
+            replacement (cond (= b 38) "&amp;" (= b 60) "&lt;" (= b 62) "&gt;" (= b 34) "&quot;" :else "")]
+        (when (> (len replacement) 0)
+          (push-str! (mut out) (sub s start i))
+          (push-str! (mut out) replacement)
+          (set! start (+ i 1)))))
+    (push-str! (mut out) (sub s start hi)))
+  0)
+
+;;; S[LO, HI) as inline Markdown, onto OUT.
+(defn inline! [(out (mut StringBuilder)) (s String) (lo i64) (hi i64)] (-> void)
+  (let [(mut i) lo (mut text) lo]
+    (while (< i hi)
+      (let [b (byte s i)
+            ; where the span that starts here ends (its closing marker), or -1
+            close (cond
+                    (= b 96) (find-byte s 96 (+ i 1) hi)
+                    (and (or (= b 42) (= b 95)) (< (+ i 1) hi) (= (byte s (+ i 1)) b))
+                      (find-double s b (+ i 2) hi)
+                    (or (= b 42) (= b 95)) (find-byte s b (+ i 1) hi)
+                    (= b 91) (find-byte s 93 (+ i 1) hi)
+                    :else -1)
+            link-end (if (and (= b 91) (>= close 0) (< (+ close 1) hi) (= (byte s (+ close 1)) 40))
+                         (find-byte s 41 (+ close 2) hi)
+                         -1)]
+        (cond
+          (and (= b 96) (> close i))
+            (do (escape! (mut out) s text i)
+                (push-str! (mut out) "<code>")
+                (escape! (mut out) s (+ i 1) close)
+                (push-str! (mut out) "</code>")
+                (set! i (+ close 1))
+                (set! text i))
+          (and (or (= b 42) (= b 95)) (< (+ i 1) hi) (= (byte s (+ i 1)) b) (> close (+ i 2)))
+            (do (escape! (mut out) s text i)
+                (push-str! (mut out) "<strong>")
+                (inline! (mut out) s (+ i 2) close)
+                (push-str! (mut out) "</strong>")
+                (set! i (+ close 2))
+                (set! text i))
+          (and (or (= b 42) (= b 95)) (> close (+ i 1)))
+            (do (escape! (mut out) s text i)
+                (push-str! (mut out) "<em>")
+                (inline! (mut out) s (+ i 1) close)
+                (push-str! (mut out) "</em>")
+                (set! i (+ close 1))
+                (set! text i))
+          (> link-end 0)
+            (do (escape! (mut out) s text i)
+                (push-str! (mut out) "<a href=\"")
+                (escape! (mut out) s (+ close 2) link-end)
+                (push-str! (mut out) "\">")
+                (inline! (mut out) s (+ i 1) close)
+                (push-str! (mut out) "</a>")
+                (set! i (+ link-end 1))
+                (set! text i))
+          :else (set! i (+ i 1)))))
+    (escape! (mut out) s text hi))
+  0)
+
+; ---- lines ----------------------------------------------------------------------
+
+(defstruct Line [(lo i64) (hi i64)])
+
+;;; The lines of S, each without its newline (or carriage return).
+(defn lines-of [(a (dyn alloc/Allocator)) (s String)] (-> (ArrayList Line))
+  (let [(mut out) (ArrayList::new [Line] a)
+        n (len s)
+        (mut start) 0]
+    (for [i 0 (+ n 1)]
+      (when (or (= i n) (= (byte s i) 10))
+        (let [end (if (and (> i start) (= (byte s (- i 1)) 13)) (- i 1) i)]
+          (when (or (< i n) (> end start)) (push! (mut out) (Line :lo start :hi end))))
+        (set! start (+ i 1))))
+    out))
+
+;;; The first byte of LINE that is not a space or tab: its indentation's end.
+(defn first-nonspace [(s String) (line Line)] (-> i64)
+  (let [(mut i) (.lo line)]
+    (while (and (< i (.hi line)) (space? (byte s i))) (set! i (+ i 1)))
+    i))
+
+(defn blank? [(s String) (line Line)] (-> bool)
+  (= (first-nonspace s line) (.hi line)))
+
+(defn starts? [(s String) (line Line) (prefix String)] (-> bool)
+  (let [lo (first-nonspace s line)]
+    (and (<= (+ lo (len prefix)) (.hi line))
+         (= (sub s lo (+ lo (len prefix))) prefix))))
+
+;;; How many `#` open LINE as a heading (1 to 6, then a space), or 0.
+(defn heading-level [(s String) (line Line)] (-> i64)
+  (let [lo (first-nonspace s line)
+        (mut n) 0]
+    (while (and (< (+ lo n) (.hi line)) (= (byte s (+ lo n)) 35)) (set! n (+ n 1)))
+    (if (and (>= n 1) (<= n 6) (< (+ lo n) (.hi line)) (space? (byte s (+ lo n)))) n 0)))
+
+(defn rule? [(s String) (line Line)] (-> bool)
+  (let [lo (first-nonspace s line)
+        (mut marks) 0
+        (mut other) false]
+    (for [i lo (.hi line)]
+      (let [b (byte s i)]
+        (cond (or (= b 45) (= b 42) (= b 95)) (set! marks (+ marks 1))
+              (space? b) 0
+              :else (set! other true))))
+    (and (not other) (>= marks 3))))
+
+;;; Where an unordered item's text begins (after `- ` or `* `), or -1.
+(defn bullet-text [(s String) (line Line)] (-> i64)
+  (let [lo (first-nonspace s line)]
+    (if (and (< (+ lo 1) (.hi line))
+             (or (= (byte s lo) 45) (= (byte s lo) 42) (= (byte s lo) 43))
+             (space? (byte s (+ lo 1))))
+        (+ lo 2)
+        -1)))
+
+;;; Where an ordered item's text begins (after `12. `), or -1.
+(defn number-text [(s String) (line Line)] (-> i64)
+  (let [lo (first-nonspace s line)
+        (mut i) lo]
+    (while (and (< i (.hi line)) (digit? (byte s i))) (set! i (+ i 1)))
+    (if (and (> i lo) (< (+ i 1) (.hi line)) (= (byte s i) 46) (space? (byte s (+ i 1))))
+        (+ i 2)
+        -1)))
+
+;;; Does LINE begin a block of its own, ending a paragraph before it?
+(defn opens-block? [(s String) (line Line)] (-> bool)
+  (or (> (heading-level s line) 0) (starts? s line "```") (starts? s line ">")
+      (>= (bullet-text s line) 0) (>= (number-text s line) 0) (rule? s line)))
+
+; ---- blocks -----------------------------------------------------------------------
+
+;;; A list, from line AT, of the kind ORDERED; the line after it.
+(defn list! [(out (mut StringBuilder)) (s String) (ls (ref (ArrayList Line))) (at i64) (ordered bool)] (-> i64)
+  (push-str! (mut out) (if ordered "<ol>\n" "<ul>\n"))
+  (let [(mut i) at (mut going) true]
+    (while (and going (< i (len ls)))
+      (let [line (get ls i)
+            start (if ordered (number-text s line) (bullet-text s line))]
+        (if (< start 0)
+            (set! going false)
+            (do (push-str! (mut out) "<li>")
+                (inline! (mut out) s start (.hi line))
+                (push-str! (mut out) "</li>\n")
+                (set! i (+ i 1))))))
+    (push-str! (mut out) (if ordered "</ol>\n" "</ul>\n"))
+    i))
+
+;;; A fenced code block from line AT; the line after its closing fence.
+(defn fence! [(out (mut StringBuilder)) (s String) (ls (ref (ArrayList Line))) (at i64)] (-> i64)
+  (let [opening (get ls at)
+        lang-lo (+ (first-nonspace s opening) 3)]
+    (if (< lang-lo (.hi opening))
+        (do (push-str! (mut out) "<pre><code class=\"language-")
+            (escape! (mut out) s lang-lo (.hi opening))
+            (push-str! (mut out) "\">"))
+        (push-str! (mut out) "<pre><code>"))
+    (let [(mut i) (+ at 1) (mut going) true]
+      (while (and going (< i (len ls)))
+        (let [line (get ls i)]
+          (if (starts? s line "```")
+              (set! going false)
+              (do (escape! (mut out) s (.lo line) (.hi line))
+                  (push-str! (mut out) "\n")))
+          (set! i (+ i 1))))
+      (push-str! (mut out) "</code></pre>\n")
+      i)))
+
+;;; A quote from line AT, its lines joined as one paragraph; the line after it.
+(defn quote! [(out (mut StringBuilder)) (s String) (ls (ref (ArrayList Line))) (at i64)] (-> i64)
+  (push-str! (mut out) "<blockquote><p>")
+  (let [(mut i) at (mut first) true]
+    (while (and (< i (len ls)) (starts? s (get ls i) ">"))
+      (let [line (get ls i)
+            lo (+ (first-nonspace s line) 1)
+            text (if (and (< lo (.hi line)) (space? (byte s lo))) (+ lo 1) lo)]
+        (unless first (push-str! (mut out) "\n"))
+        (inline! (mut out) s text (.hi line))
+        (set! first false)
+        (set! i (+ i 1))))
+    (push-str! (mut out) "</p></blockquote>\n")
+    i))
+
+;;; A paragraph from line AT; the line after it.
+(defn paragraph! [(out (mut StringBuilder)) (s String) (ls (ref (ArrayList Line))) (at i64)] (-> i64)
+  (push-str! (mut out) "<p>")
+  (let [(mut i) at (mut going) true]
+    (while (and going (< i (len ls)))
+      (let [line (get ls i)]
+        (if (or (blank? s line) (and (> i at) (opens-block? s line)))
+            (set! going false)
+            (do (when (> i at) (push-str! (mut out) "\n"))
+                (inline! (mut out) s (first-nonspace s line) (.hi line))
+                (set! i (+ i 1))))))
+    (push-str! (mut out) "</p>\n")
+    i))
+
+;;; SOURCE, Markdown, as HTML, in memory from A.
+(defn render [(a (dyn alloc/Allocator)) (source String)] (-> String)
+  (let [ls (lines-of a source)
+        (mut out) (StringBuilder::new a)
+        (mut i) 0]
+    (while (< i (len ls))
+      (let [line (get ls i)
+            level (heading-level source line)]
+        (cond
+          (blank? source line) (set! i (+ i 1))
+          (> level 0)
+            (do (push-str! (mut out) (format a "<h{}>" level))
+                (let [lo (+ (first-nonspace source line) level)]
+                  (inline! (mut out) source (first-nonspace source (Line :lo lo :hi (.hi line))) (.hi line)))
+                (push-str! (mut out) (format a "</h{}>\n" level))
+                (set! i (+ i 1)))
+          (starts? source line "```") (set! i (fence! (mut out) source ls i))
+          (rule? source line) (do (push-str! (mut out) "<hr>\n") (set! i (+ i 1)))
+          (starts? source line ">") (set! i (quote! (mut out) source ls i))
+          (>= (bullet-text source line) 0) (set! i (list! (mut out) source ls i false))
+          (>= (number-text source line) 0) (set! i (list! (mut out) source ls i true))
+          :else (set! i (paragraph! (mut out) source ls i)))))
+    (finish! (mut out))))
+
+; ---- counting ------------------------------------------------------------------------
+
+;;; How many words S has: runs of bytes that are not whitespace.
+(defn word-count [(s String)] (-> i64)
+  (let [(mut n) 0 (mut inside) false]
+    (for [i 0 (len s)]
+      (let [b (byte s i)
+            white (or (space? b) (= b 10) (= b 13))]
+        (when (and (not white) (not inside)) (set! n (+ n 1)))
+        (set! inside (not white))))
+    n))
+
+;;; What a document holds.
+(defstruct Summary [(words i64) (headings i64) (lines i64)])
+
+(defn summarize [(a (dyn alloc/Allocator)) (source String)] (-> Summary)
+  (let [ls (lines-of a source)
+        (mut headings) 0]
+    (for line (iter ls)
+      (when (> (heading-level source line) 0) (set! headings (+ headings 1))))
+    (Summary :words (word-count source) :headings headings :lines (len ls))))

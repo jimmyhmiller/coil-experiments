@@ -1,0 +1,178 @@
+(module experiments.platforms.cli.host)
+
+;;; The CLI platform's host: a command-line program's world, narrowed.
+;;;
+;;; - Text goes to standard output and standard error, and lines come from
+;;;   standard input.
+;;; - Files are read and written only inside the directory the program was
+;;;   started in. A path is relative, has no `..`, and must resolve (symlinks
+;;;   followed) to somewhere under that directory, or the operation fails.
+;;; - Memory comes from the platform: the application is handed an allocator
+;;;   with a budget, and a program that goes over it is stopped with a message
+;;;   that says so.
+;;;
+;;; Its exported operations are what an application may call; the glue
+;;; (`experiments.platforms.cli.platform`) calls the rest.
+
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.string" :use *)
+(import "coil.io" :as io)
+(import "coil.fs" :as fs)
+(import "coil.path" :as path)
+(import "coil.libc" :as libc)
+
+(export print! eprint! read-line! read-file! write-file!
+        Budget budget-new budget-used budget-allocator start-sandbox! arguments)
+
+; ---- output and input ----------------------------------------------------------
+
+;;; Write TEXT to standard output.
+(defn print! [(text String)] (-> void)
+  (io/write-str (io/stdout) text)
+  0)
+
+;;; Write TEXT to standard error.
+(defn eprint! [(text String)] (-> void)
+  (io/write-str (io/stderr) text)
+  0)
+
+;;; The next line of standard input, without its newline, in memory from A; None
+;;; at the end of the input.
+(defn read-line! [(a (dyn alloc/Allocator))] (-> (Option String))
+  (let [(mut line) (StringBuilder::new a)]
+    (match (io/read-line (io/stdin) (mut line))
+      (Ok [n]
+        (if (= n 0)
+            (None [String])
+            (let [text (finish! (mut line))
+                  end (len text)]
+              (Some (if (and (> end 0) (= (cast i64 (get text (- end 1))) 10))
+                        (sub text 0 (- end 1))
+                        text)))))
+      (Err [_] (None [String])))))
+
+; ---- the sandbox ----------------------------------------------------------------
+
+(defn root-cell [] (-> (ptr String)) (primitive/alloc-static String))
+
+;;; Fix the sandbox at the directory the program was started in.
+(defn start-sandbox! [(a (dyn alloc/Allocator))] (-> void)
+  (match (path/realpath-opt a ".")
+    (Some [root] (store! (root-cell) root))
+    (None [] (do (eprint! "cli platform: cannot resolve the working directory\n") (libc/exit 70))))
+  0)
+
+;;; Is PATH one the application may name: relative, with no `..` component?
+(defn plain-relative? [(p String)] (-> bool)
+  (let [n (len p)
+        (mut ok) (and (> n 0) (!= (cast i64 (get p 0)) 47))
+        (mut start) 0]
+    (for [i 0 (+ n 1)]
+      (when (or (= i n) (= (cast i64 (get p i)) 47))
+        (when (= (sub p start i) "..") (set! ok false))
+        (set! start (+ i 1))))
+    ok))
+
+;;; Is RESOLVED, an absolute path with symlinks resolved, the sandbox or under it?
+(defn inside-root? [(resolved String)] (-> bool)
+  (let [root (load (root-cell))]
+    (or (= resolved root)
+        (and (> (len resolved) (len root))
+             (= (sub resolved 0 (len root)) root)
+             (= (cast i64 (get resolved (len root))) 47)))))
+
+;;; Why PATH may not be read or written, or None when it may: it names an
+;;; existing thing (TARGET), or, for a file to create, its directory.
+(defn refusal [(a (dyn alloc/Allocator)) (p String) (creating bool)] (-> (Option String))
+  (if (not (plain-relative? p))
+      (Some (format a "'{}' is outside the sandbox: paths are relative and have no '..'" p))
+      (let [target (if creating (path/dirname p) p)
+            checked (if (= (len target) 0) "." target)]
+        (match (path/realpath-opt a checked)
+          (Some [resolved]
+            (if (inside-root? resolved)
+                (None [String])
+                (Some (format a "'{}' resolves outside the sandbox, to {}" p resolved))))
+          (None [] (Some (format a "'{}' does not exist" checked)))))))
+
+;;; The text of the file at PATH, under the sandbox, in memory from A.
+(defn read-file! [(a (dyn alloc/Allocator)) (p String)] (-> (Result String String))
+  (match (refusal a p false)
+    (Some [why] (Err why))
+    (None []
+      (match (fs/read-text a p)
+        (Ok [text] (Ok text))
+        (Err [e] (Err (format a "cannot read '{}': {}" p e)))))))
+
+;;; Write TEXT to the file at PATH, under the sandbox; the bytes written.
+(defn write-file! [(a (dyn alloc/Allocator)) (p String) (text String)] (-> (Result i64 String))
+  (match (refusal a p true)
+    (Some [why] (Err why))
+    (None []
+      (match (fs/write-file a p text)
+        (Ok [n] (Ok n))
+        (Err [e] (Err (format a "cannot write '{}': {}" p e)))))))
+
+; ---- memory ----------------------------------------------------------------------
+
+;;; An allocator with a budget: the heap, until LIMIT bytes are in use at once.
+(defstruct Budget [(used i64) (limit i64) (peak i64)])
+
+(defn budget-new [(limit i64)] (-> (ptr Budget))
+  (let [b (primitive/alloc-static Budget)]
+    (store! b (Budget :used 0 :limit limit :peak 0))
+    b))
+
+(defn budget-used [(b (ptr Budget))] (-> i64) (load (field b peak)))
+
+(defn heap [] (-> (dyn alloc/Allocator)) (alloc/malloc-allocator))
+
+;;; The program asked for more than its budget: say so, and stop it.
+(defn over-budget [(b (ptr Budget)) (bytes i64)] (-> never)
+  (eprint! (format (heap) "cli platform: the application asked for {} more bytes, over its memory budget of {} ({} in use)\n"
+                   bytes (load (field b limit)) (load (field b used))))
+  (libc/exit 75))
+
+(defn charge! [(b (ptr Budget)) (bytes i64)] (-> void)
+  (let [used (+ (load (field b used)) bytes)]
+    (when (> used (load (field b limit))) (over-budget b bytes))
+    (store! (field b used) used)
+    (when (> used (load (field b peak))) (store! (field b peak) used)))
+  0)
+
+(defn refund! [(b (ptr Budget)) (bytes i64)] (-> void)
+  (store! (field b used) (- (load (field b used)) bytes))
+  0)
+
+(impl alloc/Allocator Budget
+  (allocate [(self (ptr Budget)) (request (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (charge! self (load (field request bytes)))
+    (alloc/allocate (heap) request))
+  (resize [(self (ptr Budget)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> bool)
+    (if (alloc/resize (heap) memory old new)
+        (do (charge! self (- (load (field new bytes)) (load (field old bytes)))) true)
+        false))
+  (remap [(self (ptr Budget)) (memory (ptr i8)) (old (ref alloc/AllocRequest)) (new (ref alloc/AllocRequest))] (-> (Option (ptr i8)))
+    (charge! self (- (load (field new bytes)) (load (field old bytes))))
+    (alloc/remap (heap) memory old new))
+  (deallocate [(self (ptr Budget)) (memory (ptr i8)) (request (ref alloc/AllocRequest))] (-> i64)
+    (refund! self (load (field request bytes)))
+    (alloc/deallocate (heap) memory request)))
+
+(defn budget-allocator [(b (ptr Budget))] (-> (dyn alloc/Allocator))
+  (primitive/make-dyn alloc/Allocator b))
+
+; ---- the command line --------------------------------------------------------------
+
+;;; The program's arguments after its name, in memory from A.
+(defn arguments [(a (dyn alloc/Allocator)) (argc i32) (argv (ptr (ptr i8)))] (-> (slice String))
+  (let [n (- (cast i64 argc) 1)
+        out (match (alloc/alloc [String] a (max0 n))
+              (Some [s] s)
+              (None [] (alloc/oom)))]
+    (for [i 0 n]
+      (set! out i (from-cstr (load (primitive/index argv (+ i 1))))))
+    out))
+
+(defn max0 [(n i64)] (-> i64) (if (< n 0) 0 n))

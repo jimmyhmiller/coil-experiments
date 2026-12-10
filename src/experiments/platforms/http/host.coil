@@ -1,0 +1,186 @@
+(module experiments.platforms.http.host)
+
+;;; The HTTP platform's host: a web server. It owns the socket, the accept loop
+;;; and the parsing; an application sees one request at a time, as an
+;;; `experiments.platforms.http.api` Request, and answers it with a Response.
+;;;
+;;; - Each request gets its own memory: an arena, emptied when the response has
+;;;   been sent. Nothing an application allocates outlives its request, and a
+;;;   request that needs more than the arena holds ends the server, a crash.
+;;; - What outlives a request is the platform's: a key-value store
+;;;   (`kv-get!`, `kv-put!`), which copies what it keeps into its own memory.
+;;; - `log!` writes a line to the server's log, standard error.
+;;;
+;;; It listens on 127.0.0.1 at the port in PORT, 8000 when PORT is unset, and
+;;; answers each connection with one response and closes it.
+
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :as alloc)
+(import "coil.cc" :as cc)
+(import "coil.string" :use *)
+(import "coil.hashmap" :use [HashMap])
+(import "coil.io" :as io)
+(import "coil.os" :as os)
+(import "coil.libc" :as libc)
+(import "coil.socket" :as socket)
+(import "coil.http.server" :as server)
+(import "experiments.platforms.http.api" :as api)
+
+(export kv-get! kv-put! log! serve)
+
+; ---- the store ------------------------------------------------------------------
+
+(defn heap [] (-> (dyn alloc/Allocator)) (alloc/malloc-allocator))
+
+(defstruct Store [(map (HashMap String String)) (ready bool)])
+
+(defn store-cell [] (-> (ptr Store)) (primitive/alloc-static Store))
+
+(defn store [] (-> (ptr Store))
+  (let [s (store-cell)]
+    (unless (.ready s)
+      (store! (field s map) (HashMap::new [String String] (heap)))
+      (store! (field s ready) true))
+    s))
+
+;;; The value kept under KEY, copied into A (the request's memory), or None.
+(defn kv-get! [(a (dyn alloc/Allocator)) (key String)] (-> (Option String))
+  (match (get (.map (store)) key)
+    (Some [v] (Some (String::copy a (cast (slice u8) v))))
+    (None [] (None [String]))))
+
+;;; Keep VALUE under KEY, beyond this request: the store copies both.
+(defn kv-put! [(key String) (value String)] (-> void)
+  (let [s (store)
+        kept (String::copy (heap) (cast (slice u8) value))]
+    (match (get (.map s) key)
+      (Some [old] (do (set! (mut (field s map)) key kept) (String::free! (heap) old)))
+      (None [] (set! (mut (field s map)) (String::copy (heap) (cast (slice u8) key)) kept))))
+  0)
+
+;;; One line in the server's log.
+(defn log! [(line String)] (-> void)
+  (io/write-str (io/stderr) "app: ")
+  (io/write-line (io/stderr) line)
+  0)
+
+; ---- serving ----------------------------------------------------------------------
+
+;;; How much memory one request may use: the arena's size.
+(const request-memory 8388608)
+
+;;; The most bytes of a request the server reads.
+(const request-limit 1048576)
+
+(defn port-from-env [] (-> i64)
+  (match (os/get-env (heap) "PORT")
+    (Ok [found]
+      (match found
+        (Some [s]
+          (let [(mut n) 0 (mut ok) (> (len s) 0)]
+            (for [i 0 (len s)]
+              (let [b (cast i64 (get s i))]
+                (if (and (>= b 48) (<= b 57)) (set! n (+ (* n 10) (- b 48))) (set! ok false))))
+            (if (and ok (> n 0) (< n 65536)) n 8000)))
+        (None [] 8000)))
+    (Err [_] 8000)))
+
+(defn status-text [(status i64)] (-> String)
+  (cond (= status 200) "OK" (= status 303) "See Other" (= status 400) "Bad Request"
+        (= status 404) "Not Found" (= status 405) "Method Not Allowed"
+        (= status 413) "Content Too Large" (= status 500) "Internal Server Error"
+        :else "Unknown"))
+
+(defn send-all! [(c (ptr socket/TcpConnection)) (s String)] (-> void)
+  (let [(mut at) 0 (mut going) true]
+    (while (and going (< at (len s)))
+      (match (socket/TcpConnection::write c (primitive/index (cast (ptr i8) (data s)) at) (- (len s) at))
+        (Ok [n] (if (> n 0) (set! at (+ at n)) (set! going false)))
+        (Err [_] (set! going false)))))
+  0)
+
+(defn send-response! [(a (dyn alloc/Allocator)) (c (ptr socket/TcpConnection)) (r api/Response)] (-> void)
+  (let [status (.status r)
+        location (= status 303)
+        body (if location "" (.body r))
+        head (if location
+                 (format a "HTTP/1.1 303 See Other\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" (.body r))
+                 (format a "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n"
+                         status (status-text status) (.content-type r) (len body)))]
+    (send-all! c head)
+    (send-all! c body))
+  0)
+
+;;; The request on C, read whole into BUFFER, or the status to refuse it with.
+(defn read-request [(a (dyn alloc/Allocator)) (c (ptr socket/TcpConnection)) (buffer (ptr u8))]
+  (-> (Result server/Request i64))
+  (let [(mut p) (primitive/zeroed server/RequestParser)
+        (mut have) 0
+        (mut result) (Err [server/Request i64] 0)
+        (mut going) true]
+    (server/request-parser-init! (mut p) a)
+    (while going
+      (if (>= have request-limit)
+          (do (set! result (Err 413)) (set! going false))
+          (match (socket/TcpConnection::read c (cast (ptr i8) (primitive/index buffer have)) (- request-limit have))
+            (Ok [n]
+              (if (= n 0)
+                  (set! going false)
+                  (do
+                    (set! have (+ have n))
+                    (match (server/request-parser-feed! (mut p) (slice::new buffer have))
+                      (Ok [found] (match found
+                                    (Some [r] (do (set! result (Ok r)) (set! going false)))
+                                    (None [] 0)))
+                      (Err [e] (do (set! result (Err (if (server/limit-exceeded? e) 413 400)))
+                                   (set! going false)))))))
+            (Err [_] (set! going false)))))
+    result))
+
+;;; The application's view of R.
+(defn to-api [(r server/Request)] (-> api/Request)
+  (let [target (server/target r)
+        q (match (find target "?") (Some [i] i) (None [] -1))]
+    (api/Request :method (server/method r)
+                 :path (if (>= q 0) (sub target 0 q) target)
+                 :query (if (>= q 0) (sub target (+ q 1) (len target)) "")
+                 :body (cast String (server/body r)))))
+
+;;; Answer one connection, with memory from the arena AR, which is emptied after.
+(defn answer! [(ar (ptr alloc/Arena)) (c (ptr socket/TcpConnection))
+               (buffer (ptr u8)) (handle (fnptr (cc/C) [api/Request (dyn alloc/Allocator)] api/Response))] (-> void)
+  (let [a (alloc/arena-over-buffer ar (load (field ar base)) (load (field ar cap)))]
+    (match (read-request a c buffer)
+      (Ok [r]
+        (let [request (to-api r)
+              response (primitive/call-ptr handle request a)]
+          (send-response! a c response)
+          (io/write-str (io/stderr) (format a "{} {} -> {} ({} bytes)\n"
+                                            (.method request) (.path request) (.status response)
+                                            (if (= (.status response) 303) 0 (len (.body response)))))))
+      (Err [status]
+        (when (> status 0)
+          (send-response! a c (api/respond status "text/plain; charset=utf-8"
+                                           (format a "{}\n" (status-text status))))))))
+  0)
+
+;;; Serve HANDLE until the process is stopped.
+(defn serve [(handle (fnptr (cc/C) [api/Request (dyn alloc/Allocator)] api/Response))] (-> i64)
+  (let [port (port-from-env)
+        (mut listener) (primitive/zeroed socket/TcpListener)]
+    (match (socket/TcpListener::listen (heap) (mut listener) "127.0.0.1" port true 64)
+      (Err [e] (do (io/write-str (io/stderr) (format (heap) "http platform: cannot listen on port {}: {}\n" port e))
+                   1))
+      (Ok [_]
+        (io/write-str (io/stderr) (format (heap) "http platform: listening on http://127.0.0.1:{}/\n" port))
+        (let [ar (alloc/arena-new request-memory)
+              buffer (match (alloc/alloc [u8] (heap) request-limit)
+                       (Some [s] (data s))
+                       (None [] (alloc/oom)))
+              (mut connection) (primitive/zeroed socket/TcpConnection)]
+          (loop
+            (match (socket/TcpListener::accept (mut listener) (mut connection))
+              (Ok [c] (do (answer! ar c buffer handle)
+                          (socket/TcpConnection::close! c)))
+              (Err [e] (io/write-str (io/stderr) (format (heap) "http platform: {}\n" e)))))
+          0)))))
