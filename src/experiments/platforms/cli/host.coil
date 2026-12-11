@@ -1,18 +1,21 @@
 (module experiments.platforms.cli.host)
 
-;;; The CLI platform's host: a command-line program's world, narrowed.
+;;; The CLI platform's host: a command-line program's world, narrowed, and
+;;; handed to the application as capabilities, in an `Io`.
 ;;;
-;;; - Text goes to standard output and standard error, and lines come from
-;;;   standard input.
-;;; - Files are read and written only inside the directory the program was
-;;;   started in. A path is relative, has no `..`, and must resolve (symlinks
-;;;   followed) to somewhere under that directory, or the operation fails.
+;;; - `Stdout` and `Stderr` write text; `Stdin` reads lines.
+;;; - `ReadFiles` and `WriteFiles` read and write files only inside the
+;;;   directory the program was started in. A path is relative, has no `..`,
+;;;   and must resolve (symlinks followed) to somewhere under that directory, or
+;;;   the operation fails.
 ;;; - Memory comes from the platform: the application is handed an allocator
 ;;;   with a budget, and a program that goes over it is stopped with a message
 ;;;   that says so.
 ;;;
-;;; Its exported operations are what an application may call; the glue
-;;; (`experiments.platforms.cli.platform`) calls the rest.
+;;; A capability holds nothing: what it may do is its type's, and the state
+;;; behind it (the sandbox's root) is the platform's. The application calls
+;;; the capabilities' methods; the glue (`experiments.platforms.cli.platform`)
+;;; calls the rest.
 
 (import "coil.primitive" :as primitive)
 (import "coil.alloc" :as alloc)
@@ -22,24 +25,65 @@
 (import "coil.path" :as path)
 (import "coil.libc" :as libc)
 
-(export print! eprint! read-line! read-file! write-file!
+(export Io Stdout Stderr Stdin ReadFiles WriteFiles io
         Budget budget-new budget-used budget-allocator start-sandbox! arguments)
+
+; ---- the capabilities -------------------------------------------------------------
+
+;;; Standard output: holding one is the authority to write to it.
+(defstruct Stdout [])
+;;; Standard error.
+(defstruct Stderr [])
+;;; Standard input.
+(defstruct Stdin [])
+;;; Reading files under the sandbox.
+(defstruct ReadFiles [])
+;;; Writing files under the sandbox.
+(defstruct WriteFiles [])
+
+;;; What the platform hands an application: every capability it has.
+(defstruct Io [(stdout Stdout) (stderr Stderr) (stdin Stdin)
+               (read-files ReadFiles) (write-files WriteFiles)])
+
+;;; All of them, for the glue to hand over.
+(defn io [] (-> Io)
+  (Io :stdout (Stdout) :stderr (Stderr) :stdin (Stdin)
+      :read-files (ReadFiles) :write-files (WriteFiles)))
+
+(impl Stdout
+  ;;; Write TEXT.
+  (print! [(out Stdout) (text String)] (-> void)
+    (io/write-str (io/stdout) text)
+    0))
+
+(impl Stderr
+  ;;; Write TEXT.
+  (print! [(err Stderr) (text String)] (-> void)
+    (write-error text)))
+
+(impl Stdin
+  ;;; The next line, without its newline, in memory from A; None at the end of
+  ;;; the input.
+  (read-line! [(in Stdin) (a (dyn alloc/Allocator))] (-> (Option String))
+    (read-line a)))
+
+(impl ReadFiles
+  ;;; The text of the file at P, under the sandbox, in memory from A.
+  (read! [(files ReadFiles) (a (dyn alloc/Allocator)) (p String)] (-> (Result String String))
+    (read-file a p)))
+
+(impl WriteFiles
+  ;;; Write TEXT to the file at P, under the sandbox; the bytes written.
+  (write! [(files WriteFiles) (a (dyn alloc/Allocator)) (p String) (text String)] (-> (Result i64 String))
+    (write-file a p text)))
 
 ; ---- output and input ----------------------------------------------------------
 
-;;; Write TEXT to standard output.
-(defn print! [(text String)] (-> void)
-  (io/write-str (io/stdout) text)
-  0)
-
-;;; Write TEXT to standard error.
-(defn eprint! [(text String)] (-> void)
+(defn write-error [(text String)] (-> void)
   (io/write-str (io/stderr) text)
   0)
 
-;;; The next line of standard input, without its newline, in memory from A; None
-;;; at the end of the input.
-(defn read-line! [(a (dyn alloc/Allocator))] (-> (Option String))
+(defn read-line [(a (dyn alloc/Allocator))] (-> (Option String))
   (let [(mut line) (StringBuilder::new a)]
     (match (io/read-line (io/stdin) (mut line))
       (Ok [n]
@@ -60,7 +104,7 @@
 (defn start-sandbox! [(a (dyn alloc/Allocator))] (-> void)
   (match (path/realpath-opt a ".")
     (Some [root] (store! (root-cell) root))
-    (None [] (do (eprint! "cli platform: cannot resolve the working directory\n") (libc/exit 70))))
+    (None [] (do (write-error "cli platform: cannot resolve the working directory\n") (libc/exit 70))))
   0)
 
 ;;; Is PATH one the application may name: relative, with no `..` component?
@@ -96,8 +140,7 @@
                 (Some (format a "'{}' resolves outside the sandbox, to {}" p resolved))))
           (None [] (Some (format a "'{}' does not exist" checked)))))))
 
-;;; The text of the file at PATH, under the sandbox, in memory from A.
-(defn read-file! [(a (dyn alloc/Allocator)) (p String)] (-> (Result String String))
+(defn read-file [(a (dyn alloc/Allocator)) (p String)] (-> (Result String String))
   (match (refusal a p false)
     (Some [why] (Err why))
     (None []
@@ -105,8 +148,7 @@
         (Ok [text] (Ok text))
         (Err [e] (Err (format a "cannot read '{}': {}" p e)))))))
 
-;;; Write TEXT to the file at PATH, under the sandbox; the bytes written.
-(defn write-file! [(a (dyn alloc/Allocator)) (p String) (text String)] (-> (Result i64 String))
+(defn write-file [(a (dyn alloc/Allocator)) (p String) (text String)] (-> (Result i64 String))
   (match (refusal a p true)
     (Some [why] (Err why))
     (None []
@@ -130,7 +172,7 @@
 
 ;;; The program asked for more than its budget: say so, and stop it.
 (defn over-budget [(b (ptr Budget)) (bytes i64)] (-> never)
-  (eprint! (format (heap) "cli platform: the application asked for {} more bytes, over its memory budget of {} ({} in use)\n"
+  (write-error (format (heap) "cli platform: the application asked for {} more bytes, over its memory budget of {} ({} in use)\n"
                    bytes (load (field b limit)) (load (field b used))))
   (libc/exit 75))
 

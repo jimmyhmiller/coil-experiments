@@ -7,9 +7,13 @@
 ;;; - Each request gets its own memory: an arena, emptied when the response has
 ;;;   been sent. Nothing an application allocates outlives its request, and a
 ;;;   request that needs more than the arena holds ends the server, a crash.
-;;; - What outlives a request is the platform's: a key-value store
-;;;   (`kv-get!`, `kv-put!`), which copies what it keeps into its own memory.
-;;; - `log!` writes a line to the server's log, standard error.
+;;; - What outlives a request is the platform's: a key-value store, which
+;;;   copies what it keeps into its own memory. A `Store` is the authority to
+;;;   use it.
+;;; - A `Log` writes a line to the server's log, standard error.
+;;;
+;;; The handler is given both, in an `Io`; a function of the application that
+;;; is given neither does nothing to the world.
 ;;;
 ;;; It listens on 127.0.0.1 at the port in PORT, 8000 when PORT is unset, and
 ;;; answers each connection with one response and closes it.
@@ -26,42 +30,60 @@
 (import "coil.http.server" :as server)
 (import "experiments.platforms.http.api" :as api)
 
-(export kv-get! kv-put! log! serve)
+(export Io Store Log serve)
+
+; ---- the capabilities -------------------------------------------------------------
+
+;;; The platform's key-value store: holding one is the authority to use it.
+(defstruct Store [])
+;;; The server's log.
+(defstruct Log [])
+
+;;; What the platform hands the handler with each request.
+(defstruct Io [(store Store) (log Log)])
+
+(impl Store
+  ;;; The value kept under KEY, copied into A (the request's memory), or None.
+  (get! [(s Store) (a (dyn alloc/Allocator)) (key String)] (-> (Option String))
+    (kv-get a key))
+  ;;; Keep VALUE under KEY, beyond this request: the store copies both.
+  (put! [(s Store) (key String) (value String)] (-> void)
+    (kv-put key value)))
+
+(impl Log
+  ;;; One line in the server's log.
+  (line! [(l Log) (text String)] (-> void)
+    (io/write-str (io/stderr) "app: ")
+    (io/write-line (io/stderr) text)
+    0))
 
 ; ---- the store ------------------------------------------------------------------
 
 (defn heap [] (-> (dyn alloc/Allocator)) (alloc/malloc-allocator))
 
-(defstruct Store [(map (HashMap String String)) (ready bool)])
+;;; What the store keeps, in the platform's memory.
+(defstruct Kept [(map (HashMap String String)) (ready bool)])
 
-(defn store-cell [] (-> (ptr Store)) (primitive/alloc-static Store))
+(defn kept-cell [] (-> (ptr Kept)) (primitive/alloc-static Kept))
 
-(defn store [] (-> (ptr Store))
-  (let [s (store-cell)]
+(defn kept [] (-> (ptr Kept))
+  (let [s (kept-cell)]
     (unless (.ready s)
       (store! (field s map) (HashMap::new [String String] (heap)))
       (store! (field s ready) true))
     s))
 
-;;; The value kept under KEY, copied into A (the request's memory), or None.
-(defn kv-get! [(a (dyn alloc/Allocator)) (key String)] (-> (Option String))
-  (match (get (.map (store)) key)
+(defn kv-get [(a (dyn alloc/Allocator)) (key String)] (-> (Option String))
+  (match (get (.map (kept)) key)
     (Some [v] (Some (String::copy a (cast (slice u8) v))))
     (None [] (None [String]))))
 
-;;; Keep VALUE under KEY, beyond this request: the store copies both.
-(defn kv-put! [(key String) (value String)] (-> void)
-  (let [s (store)
-        kept (String::copy (heap) (cast (slice u8) value))]
+(defn kv-put [(key String) (value String)] (-> void)
+  (let [s (kept)
+        copy (String::copy (heap) (cast (slice u8) value))]
     (match (get (.map s) key)
-      (Some [old] (do (set! (mut (field s map)) key kept) (String::free! (heap) old)))
-      (None [] (set! (mut (field s map)) (String::copy (heap) (cast (slice u8) key)) kept))))
-  0)
-
-;;; One line in the server's log.
-(defn log! [(line String)] (-> void)
-  (io/write-str (io/stderr) "app: ")
-  (io/write-line (io/stderr) line)
+      (Some [old] (do (set! (mut (field s map)) key copy) (String::free! (heap) old)))
+      (None [] (set! (mut (field s map)) (String::copy (heap) (cast (slice u8) key)) copy))))
   0)
 
 ; ---- serving ----------------------------------------------------------------------
@@ -148,12 +170,12 @@
 
 ;;; Answer one connection, with memory from the arena AR, which is emptied after.
 (defn answer! [(ar (ptr alloc/Arena)) (c (ptr socket/TcpConnection))
-               (buffer (ptr u8)) (handle (fnptr (cc/C) [api/Request (dyn alloc/Allocator)] api/Response))] (-> void)
+               (buffer (ptr u8)) (handle (fnptr (cc/C) [api/Request Io (dyn alloc/Allocator)] api/Response))] (-> void)
   (let [a (alloc/arena-over-buffer ar (load (field ar base)) (load (field ar cap)))]
     (match (read-request a c buffer)
       (Ok [r]
         (let [request (to-api r)
-              response (primitive/call-ptr handle request a)]
+              response (primitive/call-ptr handle request (Io :store (Store) :log (Log)) a)]
           (send-response! a c response)
           (io/write-str (io/stderr) (format a "{} {} -> {} ({} bytes)\n"
                                             (.method request) (.path request) (.status response)
@@ -165,7 +187,7 @@
   0)
 
 ;;; Serve HANDLE until the process is stopped.
-(defn serve [(handle (fnptr (cc/C) [api/Request (dyn alloc/Allocator)] api/Response))] (-> i64)
+(defn serve [(handle (fnptr (cc/C) [api/Request Io (dyn alloc/Allocator)] api/Response))] (-> i64)
   (let [port (port-from-env)
         (mut listener) (primitive/zeroed socket/TcpListener)]
     (match (socket/TcpListener::listen (heap) (mut listener) "127.0.0.1" port true 64)

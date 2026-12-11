@@ -51,10 +51,9 @@ refused ../reject_heap_allocation.coil "uses 'coil.primitive.alloc-heap', which 
 refused ../reject_trait_object_impl.coil \
   "main -> platform-demo.reject-trait-object-impl.run -> platform-demo.reject-trait-object-impl.Square::area (Shape) uses 'coil.primitive.llvm-ir'"
 refused ../reject_platform_extern_direct.coil "'putchar' is private"
+DENY=terminal-input refused ../tui_menu.coil \
+  "platform-demo.tui-menu.menu-loop -> experiments.platforms.tui.host.Keys::read! needs the authority 'terminal-input', which this build does not grant"
 refused ../reject_unavailable_stdlib.coil "-> coil.os.errno reaches an extern the tui platform does not provide: dlsym"
-refused ../reject_effects_annotation.coil \
-  "label declares :platform/effects \"\" but reaches terminal-output" \
-  "prompt declares :platform/effects \"terminal-output\" but reaches terminal-input"
 
 "$coil" build --release -o "$out/tui-menu" >/dev/null
 ../tui_interactive.exp "$out/tui-menu" >"$out/tui-menu.transcript"
@@ -98,12 +97,8 @@ expected="resolves outside the sandbox"; sandboxed stats etc-link/hosts
 [ ! -e "$out/escaped.html" ] || fail "md wrote outside the sandbox"
 pass "the sandbox refuses absolute paths, '..' and symlinks out"
 cd "$root/examples/platforms/md-cli"
-"$coil" check --lint-param platform.effects=report >"$out/md.effects" 2>&1
-grep -q "markdown.render.render reaches nothing: it is pure" "$out/md.effects" || fail "markdown is not pure"
-grep -q "md-cli.md.stats reaches read-files stderr stdout" "$out/md.effects" || fail "md stats effects"
-pass "effects are inferred: the markdown library is pure"
 DENY=write-files refused "src/md.coil" \
-  "md-cli.md.render-file -> experiments.platforms.cli.host.write-file! needs the authority 'write-files', which this build does not grant"
+  "md-cli.md.render-file -> experiments.platforms.cli.host.WriteFiles::write! needs the authority 'write-files', which this build does not grant"
 
 cd "$root/tests/platforms/cli/app"
 refused ../evil_dependencies.coil \
@@ -112,6 +107,10 @@ refused ../evil_dependencies.coil \
   "deps.config.theme -> coil.os.get-env reaches an extern the cli platform does not provide: getenv" \
   "deps.fastbuf.scratch -> coil.alloc.malloc-allocator reaches 3 externs the cli platform does not provide: realloc, malloc, posix_memalign" \
   "deps.slurp.slurp -> coil.fs.read-text reaches 2 externs the cli platform does not provide: open, read"
+refused ../forged_capabilities.coil \
+  "this makes a WriteFiles, a capability: only the platform makes them" \
+  "'coil.primitive.zeroed' makes a Stdin out of memory, and a capability is made only by the platform" \
+  "cli-fixtures.forged-capabilities.run -> experiments.platforms.cli.host.io is the platform's own, and not a method of one of its capabilities"
 "$coil" build ../over_budget.coil -o "$out/over-budget" >/dev/null
 status=0
 "$out/over-budget" >"$out/over-budget.stdout" 2>"$out/over-budget.stderr" || status=$?
