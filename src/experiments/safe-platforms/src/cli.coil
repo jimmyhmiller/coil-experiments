@@ -1,0 +1,167 @@
+(module experiments.safe-platforms.cli)
+
+(import "coil.primitive" :as primitive)
+(import "coil.phase" :as phase)
+(import "coil.cc" :as cc)
+(import "coil.alloc" :as alloc)
+(import "experiments.platforms.confine" :as confine)
+(import "experiments.platforms.cli.host" :as host)
+(import "safe.checking" :as checking)
+(import "safe.alloc" :use [Lease])
+(import "safe.str" :use [StrIn])
+(import "safe.vec" :use [VecIn])
+
+;;; The CLI platform for safe Coil. The application defines
+;;;
+;;;   (defn run [(args (VecIn (StrIn Lease) Lease)) (io host/Io) (mem Lease)] (-> i64) …)
+;;;
+;;; and is handed what the plain CLI platform hands its applications (see
+;;; `experiments.platforms.cli.platform`), in safe Coil's terms: its memory is a
+;;; Lease on the platform's budgeted heap, the only allocator it has, and its
+;;; capabilities' methods (`Print`, `ReadLine`, `ReadFile`, `WriteFile` below)
+;;; take and give strings in that memory.
+;;;
+;;; The application is checked twice. `confine` follows it, as it follows any
+;;; platform's application. safe Coil's rules check each of its modules, and
+;;; none of them may vouch with `(unsafe …)`: only the safe library may, and the
+;;; platform, whose code is not the application's. So what confine reads from
+;;; the program is what the program does: a capability cannot be forged, nor a
+;;; function pointer, nor memory written that the application was not given.
+
+(export platform-main Print ReadLine ReadFile WriteFile)
+
+; ---- the capabilities, in safe Coil's terms ------------------------------------------
+
+;;; Text out: standard output, or standard error.
+(deftrait Print [Self]
+  (print! [(out Self) (text (ref (StrIn Lease)))] (-> void)))
+
+;;; Lines in.
+(deftrait ReadLine [Self]
+  ;;; The next line, without its newline, in MEM; None at the end of the input.
+  (read-line! [(in Self) (mem (ref Lease))] (-> (Option (StrIn Lease)))))
+
+;;; Files read, under the sandbox.
+(deftrait ReadFile [Self]
+  ;;; The text of the file at PATH, in MEM; or why it cannot be read.
+  (read! [(files Self) (mem (ref Lease)) (path (ref (StrIn Lease)))]
+         (-> (Result (StrIn Lease) (StrIn Lease)))))
+
+;;; Files written, under the sandbox.
+(deftrait WriteFile [Self]
+  ;;; Write TEXT to the file at PATH; the bytes written, or why not (in MEM).
+  (write! [(files Self) (mem (ref Lease)) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
+          (-> (Result i64 (StrIn Lease)))))
+
+(impl Print host/Stdout
+  (print! [(out host/Stdout) (text (ref (StrIn Lease)))] (-> void)
+    (host/Stdout::print! out (StrIn::raw text))))
+
+(impl Print host/Stderr
+  (print! [(err host/Stderr) (text (ref (StrIn Lease)))] (-> void)
+    (host/Stderr::print! err (StrIn::raw text))))
+
+(impl ReadLine host/Stdin
+  (read-line! [(in host/Stdin) (mem (ref Lease))] (-> (Option (StrIn Lease)))
+    (match (host/Stdin::read-line! in (host/heap))
+      (Some [line] (Some (kept mem line)))
+      (None [] (None [(StrIn Lease)])))))
+
+(impl ReadFile host/ReadFiles
+  (read! [(files host/ReadFiles) (mem (ref Lease)) (path (ref (StrIn Lease)))]
+         (-> (Result (StrIn Lease) (StrIn Lease)))
+    (match (host/ReadFiles::read! files (host/heap) (StrIn::raw path))
+      (Ok [text] (Ok [(StrIn Lease) (StrIn Lease)] (kept mem text)))
+      (Err [why] (Err [(StrIn Lease) (StrIn Lease)] (kept mem why))))))
+
+(impl WriteFile host/WriteFiles
+  (write! [(files host/WriteFiles) (mem (ref Lease)) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
+          (-> (Result i64 (StrIn Lease)))
+    (match (host/WriteFiles::write! files (host/heap) (StrIn::raw path) (StrIn::raw text))
+      (Ok [n] (Ok [i64 (StrIn Lease)] n))
+      (Err [why] (Err [i64 (StrIn Lease)] (kept mem why))))))
+
+;;; TEXT, which the host made on the heap, copied into MEM; the heap's copy is
+;;; given back.
+(defn kept [(mem (ref Lease)) (text String)] (-> (StrIn Lease))
+  (let [copy (StrIn::from-in [Lease] (clone mem) (primitive/cast (slice u8) text))]
+    (alloc/free [u8] (host/heap) (primitive/cast (slice u8) text))
+    copy))
+
+; ---- memory ---------------------------------------------------------------------------
+
+;;; A lease on the budget lives as long as the program: the budget is the
+;;; platform's, never released, so taking and releasing a lease does nothing.
+(defn lease-kept [(state (ptr i8))] (-> i64) 0)
+
+;;; A Lease on the budgeted heap B.
+(defn budget-lease [(b (ptr host/Budget))] (-> Lease)
+  (Lease::assume
+    (alloc/unsafe-allocator-lease-new (host/budget-allocator b) (primitive/cast (ptr i8) b)
+                                      (primitive/fnptr-of lease-kept) (primitive/fnptr-of lease-kept))))
+
+; ---- the platform ------------------------------------------------------------------------
+
+;;; How much memory an application may hold at once.
+(const memory-budget 67108864)
+
+(defn declaration [] (-> Code)
+  `(platform safe-cli
+     ; the glue, the host, and the checkers, which run while the program is
+     ; compiled, never in it
+     (modules experiments.safe-platforms.cli experiments.platforms.cli.host
+              experiments.platforms.confine safe.checking safe.check)
+     (entry experiments.safe-platforms.cli.platform-main)
+     (requires run)
+     (capabilities
+       (experiments.platforms.cli.host.Stdout stdout)
+       (experiments.platforms.cli.host.Stderr stderr)
+       (experiments.platforms.cli.host.Stdin stdin)
+       (experiments.platforms.cli.host.ReadFiles read-files)
+       (experiments.platforms.cli.host.WriteFiles write-files))
+     ; The language's runtime, which the library calls and which has no effect.
+     (runtime coil.libc.memcpy coil.libc.memmove coil.libc.memset coil.libc.memcmp
+              coil.libc.memchr coil.libc.strlen)
+     ; Out of memory, and a panic: the program stops, with a message.
+     (crashes coil.alloc.oom-at coil.panic)))
+
+(defn platform-main [(argc i32) (argv (ptr (ptr i8)))
+                     (run (fnptr (cc/C) [(VecIn (StrIn Lease) Lease) host/Io Lease] i64))] (-> i64)
+  (let [heap (host/heap)
+        budget (host/budget-new memory-budget)
+        mem (budget-lease budget)
+        (mut args) (VecIn::new-in [(StrIn Lease) Lease] (clone mem))]
+    (host/start-sandbox! heap)
+    (for a (iter (host/arguments heap argc argv))
+      (VecIn::push! (mut args) (StrIn::from-in [Lease] (clone mem) (primitive/cast (slice u8) a))))
+    (primitive/call-ptr run args (host/io) mem)))
+
+;;; The modules safe Coil's rules check: the application's, its dependencies',
+;;; and the safe library's. Only the safe library's may vouch.
+(defn check [(modules Code)] (-> Code)
+  (let [decl (declaration)
+        own (checking/own-modules modules)
+        (mut checked) (primitive/code-list-new)
+        (mut vouchers) (primitive/code-list-new)]
+    (for m (confine/application-modules modules decl)
+      (when (named? own m)
+        (push! (mut checked) m)
+        (when (safe-library? m) (push! (mut vouchers) m))))
+    (confine/confine modules decl)
+    (checking/check-modules modules `(~@checked) `(~@vouchers))))
+
+(defn named? [(names Code) (name Code)] (-> bool)
+  (block :found
+    (for n names (when (primitive/code-eq n name) (return-from :found true)))
+    false))
+
+;;; Is the module named M one of the safe library's? A module belongs to the
+;;; package its name begins with, and no other package's names begin `safe.`.
+(defn safe-library? [(m Code)] (-> bool)
+  (let [text (primitive/code-source m)]
+    (and (> (len text) 5) (= (sub text 0 5) "safe."))))
+
+(defn supply-main [(modules Code)] (-> Code) (confine/provide-main modules (declaration)))
+
+(transform supply-main :phase (phase/AfterExpand) :modules (phase/OwnModules))
+(checker check)

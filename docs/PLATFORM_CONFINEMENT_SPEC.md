@@ -1,15 +1,19 @@
 # Platform confinement: the rules
 
-The contract that `src/experiments/platforms/confine.coil` implements. The
+This is the contract that `src/experiments/platforms/confine.coil` implements,
+together with the safe platforms' glue (`src/experiments/safe-platforms`). The
 tour, the examples and the comparison with Roc are in
 `ROC_PLATFORMS_FOR_COIL.md`.
 
 ## Premise
 
-The application language is Coil, unrestricted: functions, recursion, structs,
-sums, matching, macros, generics, traits, imports. Dependencies are ordinary
-Coil packages. Nothing here is a second parser or a subset language. A
-platform adds a check to the normal compiler:
+The application language is Coil, or safe Coil: functions, recursion,
+structs, sums, matching, macros, generics, traits and imports. Dependencies are
+ordinary Coil packages. There is no second parser and no subset language. A
+platform adds a check to the normal compiler, and the compiler knows nothing
+about platforms. Everything below is ordinary Coil, built as metaprograms on
+the compiler's general queries: dependency facts, `code-decl`, `resolve-at`,
+`module-definitions` and `code-macro-of`.
 
 ```text
 source -> expansion -> the platform's transform (supplies main)
@@ -18,19 +22,35 @@ source -> expansion -> the platform's transform (supplies main)
        -> monomorphization and code generation
 ```
 
+## Authority is a value
+
+What an application may do is what it is handed. A **capability** is a value
+of a type the platform declares. Its methods are the only way to do what it
+stands for. The platform constructs its capabilities and passes them to the
+functions the application must define. A function that is not handed a
+capability, directly or inside a value it is given, cannot use it, so its
+signature lists what it does to the world.
+
+A capability holds no state. The state behind it, such as the sandbox's root
+or the store's contents, stays in the platform's own code, so the application
+has no field it could change.
+
 ## The declaration
 
 ```text
 (platform NAME
-  (modules MODULE…)              the platform's own modules: trusted
-  (entry QUALIFIED-FN)           what the generated main calls
-  (requires FN…)                 what the application must define
-  (operations (QUALIFIED-FN AUTHORITY)…)
-  (grants AUTHORITY…)            what a build may use
-  (runtime QUALIFIED-EXTERN…)    library externs that are not effects
-  (crashes NAME…)                library functions or modules that end the program
-  (memory-safe))                 optional: the application is safe Coil
+  (modules MODULE…)                         the platform's trusted modules
+  (entry QUALIFIED-FN)                      what the generated main calls
+  (requires FN…)                            what the application must define
+  (capabilities (QUALIFIED-TYPE AUTHORITY)…) the values that are authorities
+  (runtime QUALIFIED-EXTERN…)               library externs that are not effects
+  (crashes NAME…))                          library functions or modules that end the program
 ```
+
+`modules` holds the glue, the host, and the checkers themselves (`confine`,
+and for a safe platform `safe.checking` and `safe.check`), which run while the
+program is compiled and never in it. A module a platform ships that is not
+listed, such as `http/api.coil`, is checked as the application is.
 
 ## main
 
@@ -42,81 +62,112 @@ platform's, that defines every name in `requires`. It appends:
   (ENTRY argc argv (primitive/fnptr-of REQUIRED)…))
 ```
 
-The two names are given that module's syntax context, so `main` is the
-program's and `ENTRY` resolves through the module's import of the glue. It is
+Both names get that module's syntax context, so `main` belongs to the
+program and `ENTRY` resolves through the module's import of the glue. It is
 an error for the application to define some but not all of `requires`, for no
 module to define them, or for the application to define `main` itself.
 
 ## The guarantee
 
 Let `R` be the set of definitions reachable from `main` along the compiler's
-dependency facts (`code-dependencies`), together with the edges described
-below. A build succeeds only if, for every `d` in `R`, reached from `c`:
+dependency facts (`code-dependencies`). A fact is recorded whatever made the
+dependency:
 
-1. `d` is an operation: its authority is in `grants`, minus whatever
-   `--lint-param platform.deny="A…"` names. `d` is a leaf: the walk does not
-   enter the platform.
-2. `d` is the entry: `c` is `main`.
-3. `d` is another function of the platform's modules: `c` is too.
-4. `d` is in `crashes`, by name or by module: a leaf. A crash is not an effect.
-5. `d` is an extern: it is in `runtime`.
-6. Otherwise `d` is a function of the library or of the application, and the
-   walk continues through its facts, with these added edges:
-   - each call in an application function's expanded body, resolved by
-     `code-decl`. This reaches impl methods, which have no facts of their
-     own, under their compiled names (`TRAIT$OWNER$M`, `inherent$OWNER$M`);
-   - where a function's facts name a trait object struct `T-dyn` and a struct
-     `S`, every method of `S`'s impl of `T` (found by `module-impls`);
-   - every impl method of the application, as a root.
+- an authored call;
+- code a macro generated;
+- a function whose address is taken;
+- each impl method that a conversion to a trait object puts in its vtable;
+- what a generic reaches through its bounds at its type arguments;
+- every drop.
 
-   A library function with no facts is refused, since the walk cannot see
-   into it.
+A constant counts as a definition, because its initializer runs too. Impl
+methods are named by their compiled symbols (`TRAIT$OWNER$M`,
+`inherent$OWNER$M`), and an impl method belongs to its owner's module.
 
-In addition, no reachable function of the application uses one of these
-primitives, resolved where it stands, so an alias counts as the primitive:
+A build succeeds only if, for every `d` in `R`, reached from `c`, one of these
+holds:
+
+1. `d` is the entry, and `c` is `main`.
+2. `d` belongs to the platform's modules:
+   - If `c` does too, `d` is the platform's own business, and the walk does not
+     enter it.
+   - Otherwise `d` must be a method of a capability type, and that
+     capability's authority must not be denied by
+     `--lint-param platform.deny="A…"`. `d` is a leaf.
+   - A function of the platform that is no capability's method, such as the
+     glue's helpers, is refused.
+3. `d` is in `crashes`, by name or by module. It is a leaf: a crash is not an
+   effect.
+4. `d` is an extern listed in `runtime`.
+5. Otherwise `d` is a function of the library or of the application, and the
+   walk continues through its facts. A function outside the program's own
+   modules that has no facts is refused, since the walk cannot see into it.
+
+In addition, no reachable definition of the application's modules uses one of
+the primitives below. A primitive is a fact of its own, whatever spelling the
+call uses, so an alias counts as the primitive:
 
 | Primitives | Why |
 |---|---|
 | `llvm-ir` `machine-code` `linker-address` `volatile-load` `volatile-store!` `alias-load` `alias-store!` `fence!` `write-register!` `csr-read` `csr-write!` `wfi!` `mret!` | reaches outside the language |
-| `call-ptr` `make-dyn` | makes a call no dependency fact names |
+| `call-ptr` | calls through a pointer, which the program could have forged |
 | `alloc-heap` `free` | takes memory the platform did not give |
 | `alloc-static` `alloc-thread-local` | keeps state in a global |
 
-Under `(memory-safe)`, no reachable function of the application depends on
-the macro `safe.core.unsafe`.
+`make-dyn` is allowed. What a trait object can call is a fact recorded where
+the object is made.
 
-The guarantee is about reachability, not imports. Importing a module is not
-an effect, and an unused function of an imported module does not affect the
+**No forging.** No form of the application's modules makes a capability:
+neither a construction of a capability type (which `code-decl` answers as
+`StructDecl`) nor a primitive given one, such as `(zeroed T)`, `(uninit [T])`
+or a cast. The rule covers every form of those modules, reachable or not.
+
+The guarantee is about reachability, not imports. Importing a module is not an
+effect, and an unused function of an imported module does not affect the
 build.
 
-## Effects
+## Safe Coil
 
-The effects of `d` are the authorities of the operations reachable from `d`
-without passing through another operation: the least fixed point over the
-edges above. With `--lint-param platform.effects=report`, each application
-function's effects are reported as a warning. A function annotated
-`:platform/effects "A…"` whose effects are not a subset of `A…` is refused.
-`""` declares a pure function.
+A platform that takes safe Coil (`experiments.safe-platforms.cli`) runs one
+more check in its checker, after the rules above.
+`safe.checking/check-modules` checks the modules that are both the
+application's (`confine/application-modules`: the program's own modules
+outside `modules`) and the program's own (`safe.checking/own-modules`). Only
+the safe library's modules (`safe.*`) may vouch with `(unsafe …)`.
+
+In a module that may not vouch, an `unsafe` the module's own code wrote is
+refused. That is an `unsafe` with something inside it that was written by hand
+(`code-macro-of` answers `Handwritten`), or that was expanded from a macro of a
+module that may not vouch. An `unsafe` that a safe-library macro wrote around
+code the same macro wrote, as `deffn`'s closures are, is the library's to vouch
+for.
 
 ## Reports
 
-Every refusal is prefixed `NAME platform:`. It gives the path from `main` and
-is located at the call that crossed the line: in the application's code where
-there is one, otherwise at the definition, otherwise at the declaration.
-Externs outside `runtime` are grouped by the first function on their path that
-is not the application's (the crossing), and reported once for each crossing
-with every such extern beyond it.
+Every refusal starts with `NAME platform:`. It gives the path from `main`, and
+points at the call that crossed the line. That is in the application's code
+where there is such a call; otherwise the definition (for an impl method, the
+form that wrote it); otherwise the declaration. Externs outside `runtime` are
+grouped by the crossing: the first function on their path that is not the
+application's. Each crossing is reported once, with every such extern beyond
+it.
 
 ## What it rests on
 
-- **The compiler's facts are complete for direct dependencies**: calls,
-  macro-generated code, and taken addresses. Trait-object dispatch and library
-  generics dispatching to a user impl are not facts. The added edges above
-  over-approximate them.
-- **The application cannot forge a call.** Without `call-ptr` and `make-dyn`
-  this holds unless memory is corrupted: plain Coil can write through any
-  pointer, and a corrupted return address or vtable calls what no fact names.
-  `(memory-safe)` with safe-coil's checker closes this; without it the
-  guarantee holds for programs that do not corrupt memory.
+- **The compiler's facts are complete.** That covers calls, macro-generated
+  code, taken addresses, vtables, generics through their bounds, and drops.
+  At a generic call site the facts over-approximate: every method of the impl
+  that satisfies each bound, and the drop of every type argument, count as
+  reached.
+- **The application cannot forge a call or a capability.** Without safe Coil,
+  this holds only for a program that does not corrupt memory. Plain Coil can
+  write through any pointer and can make any value that way: a corrupted
+  return address or vtable calls what no fact names, and a capability made out
+  of raw memory by a route no form names (a generic helper instantiated by
+  inference, say) is not seen. With safe Coil it holds outright. The
+  application follows raw memory nowhere, vouches for nothing, and calls
+  through no pointer.
 - **The platform is trusted.** Its modules are not checked, and its
-  operations are the boundary.
+  capabilities' methods are the boundary. A platform should give an effect
+  only to a capability's methods. A method of a non-capability type in its
+  modules is refused like any other platform function.

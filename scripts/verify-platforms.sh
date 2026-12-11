@@ -21,10 +21,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "  ok  $*"; }
 
 # check FILE in the current project; it must be refused with each EXPECTED text.
+# DENY names the authorities the build denies. sh keeps an assignment made
+# before a function call after the call returns, so it is read and cleared here,
+# and denies nothing in the next check.
 refused() {
   file=$1; shift
+  deny=${DENY:-}; DENY=
   log="$out/$(basename -- "$file" .coil).refusal"
-  if "$coil" check "$file" "--lint-param" "platform.deny=${DENY:-}" >"$log" 2>&1; then
+  if "$coil" check "$file" "--lint-param" "platform.deny=$deny" >"$log" 2>&1; then
     fail "$file was accepted; it must be refused"
   fi
   for expected in "$@"; do
@@ -123,6 +127,30 @@ cd "$root/examples/platforms/hello-cli"
 [ "$("$out/hello" coil roc)" = "hello, coil!
 hello, roc!" ] || fail "hello-cli"
 pass "hello-cli greets its arguments"
+
+# ---- safe CLI -------------------------------------------------------------------
+echo "safe cli platform"
+cd "$root/examples/platforms/safe-wc"
+"$coil" build -o "$out/wc" >/dev/null
+work="$out/wc-work"
+mkdir -p "$work"
+printf 'one two three\nfour\n' >"$work/a.txt"
+printf 'hello world\n' >"$work/b.txt"
+cd "$work"
+[ "$("$out/wc" a.txt b.txt)" = "2 4 19 a.txt
+1 2 12 b.txt
+3 6 31 total" ] || fail "safe-wc a.txt b.txt"
+[ "$(printf 'x y\nz\n' | "$out/wc")" = "2 3 6 -" ] || fail "safe-wc on standard input"
+if "$out/wc" /etc/passwd >"$out/wc.refusal" 2>&1; then fail "safe-wc read outside the sandbox"; fi
+grep -q "is outside the sandbox" "$out/wc.refusal" || fail "safe-wc sandbox message"
+pass "safe-wc counts files and standard input, in its Lease, inside the sandbox"
+cd "$root/tests/platforms/safe-cli/app"
+refused ../vouches.coil \
+  "safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch"
+refused ../heap.coil \
+  "reaches 2 externs the safe-cli platform does not provide: malloc, posix_memalign"
+refused ../breaks_rules.coil "safe: this is lent exclusively while it is lent"
+refused ../forges.coil "this makes a Stderr, a capability: only the platform makes them"
 
 # ---- HTTP -----------------------------------------------------------------------
 echo "http platform"
