@@ -97,6 +97,19 @@
 (defn add-once! [(xs (mut (ArrayList String))) (x String)] (-> bool)
   (if (listed? xs x) false (do (push! (mut xs) x) true)))
 
+;;; XS in order, as a new list: what a report lists does not depend on the order
+;;; the traversal met it in.
+(defn sorted [(a (dyn alloc/Allocator)) (xs (ref (ArrayList String)))] (-> (ArrayList String))
+  (let [(mut out) (ArrayList::new [String] a)]
+    (for x (iter xs)
+      (push! (mut out) x)
+      (let [(mut i) (- (len out) 1)]
+        (while (and (> i 0) (< x (get out (- i 1))))
+          (set! (mut out) i (get out (- i 1)))
+          (set! i (- i 1)))
+        (set! (mut out) i x)))
+    out))
+
 (defn joined [(a (dyn alloc/Allocator)) (xs (ref (ArrayList String))) (none String)] (-> String)
   (if (= (len xs) 0)
       none
@@ -244,8 +257,8 @@
         (= name "alias-store!") (= name "fence!") (= name "write-register!")
         (= name "csr-read") (= name "csr-write!") (= name "wfi!") (= name "mret!"))
       (Some "reaches outside the language")
-    (or (= name "call-ptr") (= name "make-dyn"))
-      (Some "makes a call no dependency fact names")
+    (= name "call-ptr")
+      (Some "calls through a pointer, which the program could have forged")
     (or (= name "alloc-heap") (= name "free"))
       (Some "takes memory the platform did not give")
     (or (= name "alloc-static") (= name "alloc-thread-local"))
@@ -259,6 +272,9 @@
    (bodies (HashMap String Code))
    ; the program's own modules (not the library's)
    (own (HashMap String i64))
+   ; every definition the application's modules write, impl methods by the
+   ; symbols the facts use (`TRAIT$OWNER$NAME`, `inherent$OWNER$NAME`)
+   (defs (HashMap String i64))
    ; qualified name -> who reached it first ("" for a root)
    (reached-from (HashMap String String))
    (work (ArrayList String))
@@ -317,7 +333,13 @@
 (defn node-of [(cx (ref Cx)) (name String)] (-> Code)
   (match (get (.bodies cx) name)
     (Some [form] form)
-    (None [] (.anchor cx))))
+    (None []
+      (if (contains? (.defs cx) name)
+          ; an impl method: the form that wrote it
+          (match (meta/definition-form (primitive/code-symbol name))
+            (primitive/Answer [form] form)
+            (_ (.anchor cx)))
+          (.anchor cx)))))
 
 (defn refuse! [(cx (mut Cx)) (node Code) (message String)] (-> void)
   (primitive/report node (format (.a cx) "{} platform: {}" (.name (.p cx)) message))
@@ -338,84 +360,41 @@
     (set! (mut (.reached-from cx)) name from)
     (push! (mut (.work cx)) name)))
 
-;;; Index the application's modules: their functions' expanded definitions and
-;;; their impl methods, which count as reached (no fact names what a trait
-;;; object or a library generic dispatches to).
+;;; Index the application's modules: what each writes, and the expanded form of
+;;; each function, to report at.
 (defn index! [(cx (mut Cx)) (modules Code)] (-> void)
   (for m modules
     (when (meta/user-module? m)
       (let [module (text (get m 0))]
         (set! (mut (.own cx)) module 1)
         (unless (platform-module? (.p cx) module)
+          (match (meta/definitions (get m 0))
+            (primitive/Answer [names]
+              (for n names (set! (mut (.defs cx)) (text n) 1)))
+            (_ 0))
           (for form m
-            (when (and (primitive/code-list? form) (> (len form) 1))
-              (let [head (get form 0)]
-                (cond
-                  (= head `defn*)
-                    (set! (mut (.bodies cx)) (format (.a cx) "{}.{}" module (text (get form 1))) form)
-                  (= head `impl)
-                    (for method form
-                      (when (and (primitive/code-list? method) (> (len method) 2)
-                                 (primitive/code-sym? (get method 0))
-                                 (primitive/code-vector? (get method 1)))
-                        (let [key (format (.a cx) "{}.impl {} {}" module
-                                          (text (get form 1)) (text (get method 0)))]
-                          (set! (mut (.bodies cx)) key method)
-                          (reach! (mut cx) key ""))))
-                  :else 0)))))))))
+            (when (and (primitive/code-list? form) (> (len form) 1) (= (get form 0) `defn*))
+              (set! (mut (.bodies cx)) (format (.a cx) "{}.{}" module (text (get form 1))) form))))))))
 
-;;; Refuse an unsafe primitive anywhere in FORM, a reachable definition of the
-;;; application. Each call head is resolved where it stands (`resolve-at`), so an
-;;; alias such as `(def ir primitive/llvm-ir)` is seen through.
-(defn scan-primitives! [(cx (mut Cx)) (name String) (form Code)] (-> void)
-  (when (and (primitive/code-list? form) (> (len form) 0))
-    (let [head (get form 0)]
-      (when (primitive/code-sym? head)
-        (match (primitive/resolve-at form head)
-          (primitive/ResolvesTo [q]
-            (let [resolved (text q)]
-              (when (= (module-of resolved) "coil.primitive")
-                (match (primitive-refusal (last-segment resolved))
-                  (Some [why]
-                    (refuse! (mut cx) form
-                      (format (.a cx) "{} uses '{}', which {}" (path-to cx name) resolved why)))
-                  (None [] 0)))))
-          (_ 0))))
-    (for child form (scan-primitives! (mut cx) name child))))
+;;; Is NAME a definition of the application: the main the platform supplied, or
+;;; anything an application module writes?
+(defn app-definition? [(cx (ref Cx)) (name String)] (-> bool)
+  (or (= name "main") (contains? (.defs cx) name)))
 
 ;;; What the call FORM runs, by the name the facts know it by, or None for a
-;;; form that is no call of code (a primitive, a type, a variant). A method is
-;;; named as its impl's function is, `TRAIT$OWNER$NAME` or `inherent$OWNER$NAME`,
-;;; from its signature `([PARAM…] RET OWNER [TRAIT])`.
+;;; form that is no call of code (a type, a variant).
 (defn called-name [(a (dyn alloc/Allocator)) (form Code)] (-> (Option String))
   (if (not (and (primitive/code-list? form) (> (len form) 0)))
       (None [String])
       (match (primitive/code-decl form)
         (primitive/Declared [module kind q signature]
-          (cond
-            ; A method of a type no module declares (`i64`'s `=`) is the library's.
-            (= (len (text module)) 0) (None [String])
-            ; A primitive has no definition; scan-primitives! judges it.
-            (= (text module) "coil.primitive") (None [String])
-            :else
-              (match kind
-                (primitive/MethodDecl []
-                  (let [owner (text (get signature 2))
-                        impl-of (if (> (len signature) 3) (text (get signature 3)) "inherent")]
-                    (Some (format a "{}${}${}" impl-of owner (last-segment (text q))))))
-                (primitive/FunctionDecl [] (Some (text q)))
-                (primitive/ExternDecl [] (Some (text q)))
-                (_ (None [String])))))
+          (match kind
+            (primitive/MethodDecl [] (Some (text q)))
+            (primitive/FunctionDecl [] (Some (text q)))
+            (primitive/ExternDecl [] (Some (text q)))
+            (primitive/PrimitiveDecl [] (Some (text q)))
+            (_ (None [String]))))
         (_ (None [String])))))
-
-;;; Reach what each call in FORM runs: how an impl method, which has no
-;;; dependency facts under its own name, is followed.
-(defn follow-calls! [(cx (mut Cx)) (name String) (form Code)] (-> void)
-  (when (primitive/code-list? form)
-    (match (called-name (.a cx) form)
-      (Some [callee] (reach! (mut cx) callee name))
-      (None [] 0))
-    (for child form (follow-calls! (mut cx) name child))))
 
 ;;; The first call in FORM of CALLEE, or None.
 (defn call-site [(a (dyn alloc/Allocator)) (form Code) (callee String)] (-> (Option Code))
@@ -436,7 +415,7 @@
 (defn site-of [(cx (ref Cx)) (caller String) (callee String)] (-> Code)
   (match (get (.bodies cx) caller)
     (Some [form] (match (call-site (.a cx) form callee) (Some [call] call) (None [] form)))
-    (None [] (.anchor cx))))
+    (None [] (node-of cx caller))))
 
 ;;; Does what NAME depends on include the safe-coil `unsafe` macro?
 (defn uses-unsafe? [(facts Code)] (-> bool)
@@ -447,60 +426,36 @@
         (set! yes true)))
     yes))
 
-;;; A trait object hides what its calls reach, and no fact names the impl
-;;; methods a conversion to one makes callable. So where NAME's facts name a
-;;; trait's object type (`T-dyn`) and a struct S, NAME reaches every method of
-;;; S's impl of T: what any call through such an object could run.
-(defn follow-trait-objects! [(cx (mut Cx)) (name String) (facts Code)] (-> void)
-  (let [a (.a cx)
-        (mut traits) (ArrayList::new [String] a)
-        (mut structs) (ArrayList::new [String] a)]
-    (for fact facts
-      (when (and (= (get fact 0) `struct) (> (len fact) 1))
-        (let [s (text (get fact 1))]
-          (if (ends-with? s "-dyn")
-              (push! (mut traits) (sub s 0 (- (len s) 4)))
-              (push! (mut structs) s)))))
-    (when (> (len traits) 0)
-      (for owner (iter structs)
-        (match (meta/module-impls (primitive/code-symbol (module-of owner)))
-          (primitive/Answer [impls]
-            (for form impls
-              (when (and (primitive/code-list? form) (> (len form) 2) (= (get form 0) `impl)
-                         (= (last-segment (text (get form 2))) (last-segment owner)))
-                (for trait (iter traits)
-                  (when (= (last-segment (text (get form 1))) (last-segment trait))
-                    (for method form
-                      (when (and (primitive/code-list? method) (> (len method) 1)
-                                 (primitive/code-sym? (get method 0)))
-                        (reach! (mut cx) (format a "{}${}${}" trait owner (text (get method 0))) name))))))))
-          (_ 0))))))
-
 (defn follow-facts! [(cx (mut Cx)) (name String)] (-> void)
-  (let [own (get (.bodies cx) name)]
-    (match own
-      (Some [form]
-        (scan-primitives! (mut cx) name form)
-        (follow-calls! (mut cx) name form))
-      (None [] 0))
+  (let [app (app-definition? cx name)]
     (match (meta/dependencies (primitive/code-symbol name))
       (primitive/Answer [facts]
-        (when (and (.memory-safe (.p cx)) (some? own) (uses-unsafe? facts))
+        (when (and (.memory-safe (.p cx)) app (uses-unsafe? facts))
           (refuse! (mut cx) (node-of cx name)
             (format (.a cx) "{} uses (unsafe …); this platform takes safe Coil, and only the platform and the safe library may be unsafe"
                     (path-to cx name))))
         (for fact facts
-          (when (and (= (get fact 0) `function) (> (len fact) 1))
-            (reach! (mut cx) (text (get fact 1)) name)))
-        (follow-trait-objects! (mut cx) name facts))
+          (when (> (len fact) 1)
+            (let [kind (get fact 0)
+                  target (text (get fact 1))]
+              (cond
+                ; a call, an address taken, a vtable or a drop: what runs
+                (= kind `function) (reach! (mut cx) target name)
+                ; a constant's initializer is code the program runs too
+                (= kind `const) (reach! (mut cx) target name)
+                ; the primitives the application's own code may not use
+                (and app (= kind `primitive))
+                  (match (primitive-refusal (last-segment target))
+                    (Some [why]
+                      (refuse! (mut cx) (site-of cx name target)
+                        (format (.a cx) "{} uses '{}', which {}" (path-to cx name) target why)))
+                    (None [] 0))
+                :else 0)))))
       (_
-        ; An impl method of the application is followed through its calls
-        ; above. Anything else the check cannot see into is refused.
-        (when (and (none? own) (not (contains? (.own cx) (module-of name))))
-          (unless (or (contains? name "$") (contains? name ".impl "))
-            (refuse! (mut cx) (.anchor cx)
-              (format (.a cx) "{} reaches '{}', which the compiler has no dependency facts for"
-                      (path-to cx name) name))))))))
+        (unless (contains? (.own cx) (module-of name))
+          (refuse! (mut cx) (.anchor cx)
+            (format (.a cx) "{} reaches '{}', which the compiler has no dependency facts for"
+                    (path-to cx name) name)))))))
 
 ;;; NAME, an extern the platform does not provide, is reached. It is reported
 ;;; with every other such extern reached through the same crossing: the first
@@ -589,7 +544,7 @@
                     (unless (listed? (.runtime p) name)
                       (forbid-extern! (mut cx) name)))
                   (_ (follow-facts! (mut cx) name))))
-              ; impl methods have no definition of their name
+              ; an impl method, which the kinds do not name
               (_ (follow-facts! (mut cx) name))))))))
 
 ; ---- effects ------------------------------------------------------------------------
@@ -634,8 +589,8 @@
           (when report
             (primitive/warn (node-of cx name)
               (format a "{} platform: {} reaches {}" (.name (.p cx)) name
-                      (joined a reached "nothing: it is pure"))))
-          (unless (contains? name ".impl ")
+                      (joined a (sorted a reached) "nothing: it is pure"))))
+          (unless (contains? name "$")
             (match (meta/annotations (primitive/code-symbol name))
               (primitive/Answer [pairs]
                 (let [(mut i) 0]
@@ -659,6 +614,7 @@
                      :p (read-platform a decl)
                      :bodies (HashMap::new [String Code] a)
                      :own (HashMap::new [String i64] a)
+                     :defs (HashMap::new [String i64] a)
                      :reached-from (HashMap::new [String String] a)
                      :work (ArrayList::new [String] a)
                      :edges (HashMap::new [String (ArrayList String)] a)
@@ -672,7 +628,7 @@
     ; application's modules.
     (let [(mut mains) (ArrayList::new [String] a)]
       (for key (iter (.bodies cx))
-        (when (and (= (last-segment key) "main") (not (contains? key ".impl ")))
+        (when (= (last-segment key) "main")
           (push! (mut mains) key)))
       (if (= (len mains) 1)
           (match (get (.bodies cx) (get mains 0))

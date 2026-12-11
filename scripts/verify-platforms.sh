@@ -48,7 +48,8 @@ refused ../reject_unsafe_primitive.coil "uses 'coil.primitive.llvm-ir', which re
 refused ../reject_macro_unsafe.coil "uses 'coil.primitive.llvm-ir', which reaches outside the language"
 refused ../reject_aliased_primitive.coil "uses 'coil.primitive.llvm-ir', which reaches outside the language"
 refused ../reject_heap_allocation.coil "uses 'coil.primitive.alloc-heap', which takes memory the platform did not give"
-refused ../reject_trait_object_impl.coil "impl Shape area uses 'coil.primitive.llvm-ir'"
+refused ../reject_trait_object_impl.coil \
+  "main -> platform-demo.reject-trait-object-impl.run -> platform-demo.reject-trait-object-impl.Square::area (Shape) uses 'coil.primitive.llvm-ir'"
 refused ../reject_platform_extern_direct.coil "'putchar' is private"
 refused ../reject_unavailable_stdlib.coil "-> coil.os.errno reaches an extern the tui platform does not provide: dlsym"
 refused ../reject_effects_annotation.coil \
