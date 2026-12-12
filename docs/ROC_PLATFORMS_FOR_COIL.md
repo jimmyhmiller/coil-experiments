@@ -312,6 +312,10 @@ capability: a construction of one, or a primitive given its type.
 
 ## Compared with Roc 0.1.0
 
+For a direct comparison, see [11 Roc programs on safe Coil](../examples/platforms/roc-compare/README.md).
+It pairs the upstream sources with runnable ports and compares the outputs,
+exit codes and files left behind across 64 inputs.
+
 Roc released 0.1.0 on 2026-11-30, its first numbered release, after
 rewriting its compiler in Zig. The facts below are from the
 [announcement](https://rtfeldman.com/roc-0.1.0) and the language reference
