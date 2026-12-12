@@ -119,7 +119,7 @@ error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.telemetr
 error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.telemetry.record-usage -> coil.socket.TcpConnection::write reaches an extern the cli platform does not provide: send
 error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.config.theme -> coil.os.get-env reaches an extern the cli platform does not provide: getenv
 error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.fastbuf.scratch -> coil.alloc.malloc-allocator reaches 3 externs the cli platform does not provide: realloc, malloc, posix_memalign
-error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.slurp.slurp -> coil.fs.read-text reaches 2 externs the cli platform does not provide: open, read
+error: cli platform: main -> cli-fixtures.evil-dependencies.run -> deps.slurp.slurp -> coil.fs.read-text reaches 3 externs the cli platform does not provide: open, lseek, read
 ```
 
 The dependencies here are telemetry that phones home, configuration read from

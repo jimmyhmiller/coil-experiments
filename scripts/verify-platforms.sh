@@ -110,7 +110,7 @@ refused ../evil_dependencies.coil \
   "deps.telemetry.record-usage -> coil.socket.TcpConnection::connect reaches 8 externs the cli platform does not provide" \
   "deps.config.theme -> coil.os.get-env reaches an extern the cli platform does not provide: getenv" \
   "deps.fastbuf.scratch -> coil.alloc.malloc-allocator reaches 3 externs the cli platform does not provide: realloc, malloc, posix_memalign" \
-  "deps.slurp.slurp -> coil.fs.read-text reaches 2 externs the cli platform does not provide: open, read"
+  "deps.slurp.slurp -> coil.fs.read-text reaches 3 externs the cli platform does not provide: open, lseek, read"
 refused ../forged_capabilities.coil \
   "this makes a WriteFiles, a capability: only the platform makes them" \
   "'coil.primitive.zeroed' makes a Stdin out of memory, and a capability is made only by the platform" \
