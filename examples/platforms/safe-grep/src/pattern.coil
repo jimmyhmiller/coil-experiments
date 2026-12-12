@@ -1,0 +1,203 @@
+;;; Byte matching for command-line patterns. Plain strings get a KMP table.
+;;; A basic expression keeps one live bit per atom and never backtracks.
+(module safe-grep.pattern)
+
+(import "coil.primitive" :as primitive)
+(import "safe.alloc" :use [Lease])
+(import "safe.str" :use [StrIn])
+(import "safe.vec" :use [VecIn])
+
+(export Pattern compile matches!)
+
+(defsum Test (Byte [(value u8)]) (Any) (Class [(at i64) (negated bool)]))
+
+(defstruct Atom [(test Test) (optional bool) (repeat bool) (live bool)])
+
+(defstruct Pattern
+  [(fold bool)
+   (start bool)
+   (end bool)
+   (literal (StrIn Lease))
+   (prefix (VecIn i64 Lease))
+   (atoms (VecIn Atom Lease))
+   (classes (VecIn bool Lease))])
+
+(defn fold [(b u8) (ignore-case bool)] (-> u8)
+  (if (and ignore-case (>= b #\A) (<= b #\Z)) (+ b 32) b))
+
+(defn special? [(s (ref (StrIn Lease)))] (-> bool)
+  (block :found
+    (for i (range 0 (StrIn::len s))
+      (case (StrIn::byte s i)
+        #\. (return-from :found true)
+        #\* (return-from :found true)
+        #\[ (return-from :found true)
+        #\\ (return-from :found true)
+        #\^ (when (= i 0) (return-from :found true))
+        #\$ (when (= (+ i 1) (StrIn::len s)) (return-from :found true))
+        0))
+    false))
+
+;;; Extend the longest matching prefix, reusing the suffixes already known.
+(defn advance [(p (ref Pattern)) (k i64) (b u8)] (-> i64)
+  (let [(mut j) k]
+    (while (and (> j 0) (!= b (StrIn::byte (.literal p) j)))
+      (set! j (primitive/load (VecIn::at (.prefix p) (- j 1)))))
+    (if (= b (StrIn::byte (.literal p) j)) (+ j 1) j)))
+
+(defn literal! [(p (mut Pattern)) (s (ref (StrIn Lease)))] (-> void)
+  (let [(mut k) 0]
+    (for i (range 0 (StrIn::len s))
+      (let [b (fold (StrIn::byte s i) (.fold p))]
+        (StrIn::push! (mut (.literal p)) b)
+        (when (> i 0) (set! k (advance p k b)))
+        (VecIn::push! (mut (.prefix p)) k))))
+  0)
+
+(defn contains? [(p (ref Pattern)) (s (ref (StrIn Lease)))] (-> bool)
+  (block
+    :matched
+      (let [n (StrIn::len s)
+            m (StrIn::len (.literal p))
+            (mut k) 0]
+        (when (and (.start p) (.end p) (!= n m)) (return-from :matched false))
+        (when (= m 0) (return-from :matched true))
+        (when (> m n) (return-from :matched false))
+        (for i (range 0 n)
+          (set! k (advance p k (fold (StrIn::byte s i) (.fold p))))
+          (when (= k m) (return-from :matched true)))
+        false)))
+
+;;; A bracket expression is one 256-entry table. A leading ] is literal,
+;;; and a hyphen is literal first or last. Report invalid ranges at their
+;;; starting byte. Named and collating classes are outside this grammar.
+(defn bracket! [(p (mut Pattern)) (s (ref (StrIn Lease))) (i (mut i64))] (-> (Result Test i64))
+  (block
+    :class
+      (let [start (- (load i) 1)
+            n (StrIn::len s)
+            base (VecIn::len (.classes p))
+            neg (and (< (load i) n) (= (StrIn::byte s (load i)) #\^))
+            (mut first) true]
+        (when neg (set! i (+ (load i) 1)))
+        (for k (range 0 256) (VecIn::push! (mut (.classes p)) false))
+        (while (< (load i) n)
+          (let [at (load i)
+                b (StrIn::byte s at)]
+            (when (and (not first) (= b #\]))
+              (set! i (+ at 1))
+              (return-from :class (Ok [Test i64] (Class base neg))))
+            (when (and (= b #\[) (< (+ at 1) n))
+              (let [c (StrIn::byte s (+ at 1))]
+                (when (or (= c #\:) (= c #\.) (= c #\=))
+                  (return-from :class (Err [Test i64] at)))))
+            (set! first false)
+            (let [span
+                    (and (< (+ at 2) n)
+                         (= (StrIn::byte s (+ at 1)) #\-)
+                         (!= (StrIn::byte s (+ at 2)) #\]))
+                  hi (if span (StrIn::byte s (+ at 2)) b)]
+              (when (< hi b) (return-from :class (Err [Test i64] at)))
+              (for k (range (cast i64 b) (+ 1 (cast i64 hi)))
+                (let [c (fold (cast u8 k) (.fold p))]
+                  (set! (VecIn::at-mut (mut (.classes p)) (+ base (cast i64 c))) true)))
+              (set! i (+ at (if span 3 1))))))
+        (Err [Test i64] start))))
+
+(defn atom! [(p (mut Pattern)) (s (ref (StrIn Lease))) (i (mut i64))] (-> (Result Test i64))
+  (let [at (load i)
+        b (StrIn::byte s at)]
+    (set! i (+ at 1))
+    (case b
+      #\[ (bracket! (mut p) s (mut i))
+      #\. (Ok (Any))
+      #\* (Err at)
+      #\\
+        (if (= (load i) (StrIn::len s))
+            (Err at)
+            (let [c (StrIn::byte s (load i))]
+              (set! i (+ (load i) 1))
+              ; Only escapes of literal punctuation. Refuse unsupported
+              ; operators, backreferences and named escapes.
+              (if (or (= c #\\) (= c #\.) (= c #\[) (= c #\]) (= c #\*) (= c #\^) (= c #\$))
+                  (Ok (Byte c))
+                  (Err at))))
+      (Ok (Byte (fold b (.fold p)))))))
+
+(defn expression! [(p (mut Pattern)) (s (ref (StrIn Lease)))] (-> (Result i64 i64))
+  (try (let [n (StrIn::len s)
+             (mut i) 0]
+         (when (and (> n 0) (= (StrIn::byte s 0) #\^))
+           (set! (.start p) true)
+           (set! i 1))
+         (while (< i n)
+           (when (and (= (+ i 1) n) (= (StrIn::byte s i) #\$))
+             (set! (.end p) true)
+             (break))
+           (let [test (try! (atom! (mut p) s (mut i)))
+                 star (and (< i n) (= (StrIn::byte s i) #\*))
+                 escaped (and (< (+ i 1) n) (= (StrIn::byte s i) #\\))
+                 plus (and escaped (= (StrIn::byte s (+ i 1)) #\+))
+                 question (and escaped (= (StrIn::byte s (+ i 1)) #\?))]
+             (when star (set! i (+ i 1)))
+             (when (or plus question) (set! i (+ i 2)))
+             (VecIn::push! (mut (.atoms p))
+                           (Atom
+                             :test test
+                             :optional (or star question)
+                             :repeat (or star plus)
+                             :live false))))
+         (Ok 0))))
+
+;;; Err contains the byte position of the first unsupported or invalid atom.
+(defn compile [(s (ref (StrIn Lease))) (fixed bool) (ignore-case bool) (whole bool) (mem (ref Lease))]
+  (-> (Result Pattern i64))
+  (let [(mut p)
+          (Pattern
+            :fold ignore-case
+            :start whole
+            :end whole
+            :literal (StrIn::new-in [Lease] (clone mem))
+            :prefix (VecIn::new-in [i64 Lease] (clone mem))
+            :atoms (VecIn::new-in [Atom Lease] (clone mem))
+            :classes (VecIn::new-in [bool Lease] (clone mem)))]
+    (if (or fixed (not (special? s)))
+        (do (literal! (mut p) s) (Ok p))
+        (match (expression! (mut p) s)
+          (Ok [_] (Ok p))
+          (Err [at] (Err at))))))
+
+(defn accepts? [(test Test) (classes (ref (VecIn bool Lease))) (b u8)] (-> bool)
+  (match test
+    (Byte [expected] (= expected b))
+    (Any [] true)
+    (Class [at negated] (!= negated (primitive/load (VecIn::at classes (+ at (cast i64 b))))))))
+
+;;; After each byte, live[j] means that some prefix ending here matched
+;;; through atom j. An optional atom can also be skipped without advancing.
+(defn matches! [(p (mut Pattern)) (line (ref (StrIn Lease)))] (-> bool)
+  (block
+    :matched
+      (let [len (StrIn::len line)
+            count (VecIn::len (.atoms p))
+            (mut live) true]
+        (when (= count 0) (return-from :matched (contains? p line)))
+        (for j (range 0 count)
+          (let [(mut a) (VecIn::at-mut (mut (.atoms p)) j)]
+            (set! live (and live (.optional a)))
+            (set! (.live a) live)))
+        (when (and live (or (not (.end p)) (= len 0))) (return-from :matched true))
+        (for i (range 0 len)
+          (let [b (fold (StrIn::byte line i) (.fold p))
+                (mut prev) (or (= i 0) (not (.start p)))]
+            (set! live (not (.start p)))
+            (for j (range 0 count)
+              (let [(mut a) (VecIn::at-mut (mut (.atoms p)) j)
+                    was (.live a)]
+                (set! live
+                      (or (and live (.optional a))
+                          (and (or prev (and was (.repeat a))) (accepts? (.test a) (.classes p) b))))
+                (set! (.live a) live)
+                (set! prev was)))
+            (when (and live (or (not (.end p)) (= (+ i 1) len))) (return-from :matched true))))
+        false)))

@@ -90,6 +90,13 @@ expected='<h1>Title</h1>
 pass "md renders Markdown inside the sandbox"
 [ "$(printf '## Hi *there*\n' | "$out/md" -)" = "<h2>Hi <em>there</em></h2>" ] || fail "md - (stdin)"
 pass "md - reads standard input"
+printf 'first\n\377\n' >"$work/incomplete"
+if "$out/md" - <"$work/incomplete" >"$out/md.partial" 2>"$out/md.error"; then
+  fail "md - reported success after invalid text"
+fi
+[ ! -s "$out/md.partial" ] || fail "md - silently rendered partial input"
+grep -F -q 'md: stdin: invalid UTF-8 at byte 0' "$out/md.error" || fail "md - read diagnostic"
+pass "md - refuses a malformed stream"
 sandboxed() {
   if "$out/md" "$@" >"$out/md.refusal" 2>&1; then fail "md $* was allowed"; fi
   grep -q "$expected" "$out/md.refusal" || { cat "$out/md.refusal" >&2; fail "md $*: no '$expected'"; }
@@ -98,6 +105,10 @@ expected="is outside the sandbox"; sandboxed stats /etc/passwd
 expected="is outside the sandbox"; sandboxed render docs/notes.md ../escaped.html
 ln -s /etc "$work/etc-link"
 expected="resolves outside the sandbox"; sandboxed stats etc-link/hosts
+printf 'untouched\n' >"$out/target.txt"
+ln -s ../target.txt "$work/out-link"
+expected="resolves outside the sandbox"; sandboxed render docs/notes.md out-link
+[ "$(cat "$out/target.txt")" = untouched ] || fail "md wrote through a link outside the sandbox"
 [ ! -e "$out/escaped.html" ] || fail "md wrote outside the sandbox"
 pass "the sandbox refuses absolute paths, '..' and symlinks out"
 cd "$root/examples/platforms/md-cli"
@@ -130,8 +141,10 @@ pass "hello-cli greets its arguments"
 
 # ---- safe CLI -------------------------------------------------------------------
 echo "safe cli platform"
-cd "$root/examples/platforms/safe-wc"
-"$coil" build -o "$out/wc" >/dev/null
+for command in cat head wc grep; do
+  cd "$root/examples/platforms/safe-$command"
+  "$coil" build --release -o "$out/$command" >/dev/null
+done
 work="$out/wc-work"
 mkdir -p "$work"
 printf 'one two three\nfour\n' >"$work/a.txt"
@@ -151,6 +164,19 @@ refused ../heap.coil \
   "reaches 2 externs the safe-cli platform does not provide: malloc, posix_memalign"
 refused ../breaks_rules.coil "safe: this is lent exclusively while it is lent"
 refused ../forges.coil "this makes a Stderr, a capability: only the platform makes them"
+refused ../forges_file.coil "this makes a FileInput, a capability: only the platform makes them"
+refused ../private_file.coil "safe: this is private to the library" "(.file file)" "(.eof r)"
+refused ../borrowed_line.coil "safe: this is lent exclusively while it is lent"
+DENY=read-files refused ../reader.coil \
+  "ReadFiles::open! (Open) needs the authority 'read-files'" \
+  "FileInput::read-some! (Source) needs the authority 'read-files'" \
+  "FileInput::drop (Drop) needs the authority 'read-files'"
+"$coil" build --release ../reader.coil --lint-param platform.deny=stdin -o "$out/reader" >/dev/null
+cd "$root/examples/platforms/roc-compare"
+"$coil" check src/number_lines.coil --lint-param platform.deny=read-files
+DENY=stdin refused src/number_lines.coil "Stdin::read-some! (Source) needs the authority 'stdin'"
+pass "file and stdin sources have independent authority"
+python3 "$root/scripts/test-safe-tools.py" "$out"
 
 # ---- HTTP -----------------------------------------------------------------------
 echo "http platform"

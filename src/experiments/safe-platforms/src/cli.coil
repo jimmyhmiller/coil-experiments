@@ -7,9 +7,19 @@
 (import "experiments.platforms.confine" :as confine)
 (import "experiments.platforms.cli.host" :as host)
 (import "safe.checking" :as checking)
+(import "safe.library" :as library)
+(import "safe.reader" :use [Source])
+(import "coil.io" :as io)
+(import "coil.fs" :as fs)
 (import "safe.alloc" :use [Lease])
 (import "safe.str" :use [StrIn])
-(import "safe.vec" :use [VecIn])
+(import "safe.vec" :use [VecIn Slice SliceMut])
+
+;;; This platform owns the process. POSIX write must be able to return
+;;; EPIPE to the application when a downstream consumer has exited.
+(extern signal :cc (cc/C) [i32 (ptr i8)] (-> (ptr i8)))
+(const SIGPIPE 13)
+(const SIG_IGN 1)
 
 ;;; The CLI platform for safe Coil. The application defines
 ;;;
@@ -18,8 +28,8 @@
 ;;; and is handed what the plain CLI platform hands its applications (see
 ;;; `experiments.platforms.cli.platform`), in safe Coil's terms: its memory is a
 ;;; Lease on the platform's budgeted heap, the only allocator it has, and its
-;;; capabilities' methods (`Print`, `ReadLine`, `ReadFile`, `WriteFile` below)
-;;; take and give strings in that memory.
+;;; capabilities open a file, read bytes or write from that memory. The
+;;; application can lend the open file without handing over ReadFiles.
 ;;;
 ;;; The application is checked twice. `confine` follows it, as it follows any
 ;;; platform's application. safe Coil's rules check each of its modules, and
@@ -28,65 +38,70 @@
 ;;; the program is what the program does: a capability cannot be forged, nor a
 ;;; function pointer, nor memory written that the application was not given.
 
-(export platform-main Print ReadLine ReadFile WriteFile)
+(export platform-main Print Open FileInput WriteFile)
 
-; ---- the capabilities, in safe Coil's terms ------------------------------------------
-
-;;; Text out: standard output, or standard error.
+;;; Write all the bytes or report the failure, including a short write
+;;; followed by an error. Neither operation assumes UTF-8.
 (deftrait Print [Self]
-  (print! [(out Self) (text (ref (StrIn Lease)))] (-> void)))
-
-;;; Lines in.
-(deftrait ReadLine [Self]
-  ;;; The next line, without its newline, in MEM; None at the end of the input.
-  (read-line! [(in Self) (mem (ref Lease))] (-> (Option (StrIn Lease)))))
-
-;;; Files read, under the sandbox.
-(deftrait ReadFile [Self]
-  ;;; The text of the file at PATH, in MEM; or why it cannot be read.
-  (read! [(files Self) (mem (ref Lease)) (path (ref (StrIn Lease)))]
-         (-> (Result (StrIn Lease) (StrIn Lease)))))
-
-;;; Files written, under the sandbox.
-(deftrait WriteFile [Self]
-  ;;; Write TEXT to the file at PATH; the bytes written, or why not (in MEM).
-  (write! [(files Self) (mem (ref Lease)) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
-          (-> (Result i64 (StrIn Lease)))))
+  (print! [(out Self) (text (ref (StrIn Lease)))] (-> (Result i64 io/IoError)))
+  (write-bytes! [(out Self) (bytes (ref (Slice u8)))] (-> (Result i64 io/IoError))))
 
 (impl Print host/Stdout
-  (print! [(out host/Stdout) (text (ref (StrIn Lease)))] (-> void)
-    (host/Stdout::print! out (StrIn::raw text))))
+  (print! [(out host/Stdout) (text (ref (StrIn Lease)))] (-> (Result i64 io/IoError))
+    (io/write-bytes (io/stdout) (StrIn::raw text)))
+  (write-bytes! [(out host/Stdout) (bytes (ref (Slice u8)))] (-> (Result i64 io/IoError))
+    (write-slice! (io/stdout) bytes)))
 
 (impl Print host/Stderr
-  (print! [(err host/Stderr) (text (ref (StrIn Lease)))] (-> void)
-    (host/Stderr::print! err (StrIn::raw text))))
+  (print! [(err host/Stderr) (text (ref (StrIn Lease)))] (-> (Result i64 io/IoError))
+    (io/write-bytes (io/stderr) (StrIn::raw text)))
+  (write-bytes! [(err host/Stderr) (bytes (ref (Slice u8)))] (-> (Result i64 io/IoError))
+    (write-slice! (io/stderr) bytes)))
 
-(impl ReadLine host/Stdin
-  (read-line! [(in host/Stdin) (mem (ref Lease))] (-> (Option (StrIn Lease)))
-    (match (host/Stdin::read-line! in (host/heap))
-      (Some [line] (Some (kept mem line)))
-      (None [] (None [(StrIn Lease)])))))
+(defn write-slice! [(out (ptr io/Writer)) (bytes (ref (Slice u8)))] (-> (Result i64 io/IoError))
+  (io/write-all out (primitive/cast (ptr i8) (.items bytes)) (Slice::len bytes)))
 
-(impl ReadFile host/ReadFiles
-  (read! [(files host/ReadFiles) (mem (ref Lease)) (path (ref (StrIn Lease)))]
-         (-> (Result (StrIn Lease) (StrIn Lease)))
-    (match (host/ReadFiles::read! files (host/heap) (StrIn::raw path))
-      (Ok [text] (Ok [(StrIn Lease) (StrIn Lease)] (kept mem text)))
-      (Err [why] (Err [(StrIn Lease) (StrIn Lease)] (kept mem why))))))
+;;; Only the platform constructs a FileInput. Its representation is private
+;;; and the compiler runs its drop wherever ownership ends.
+(defstruct FileInput [(file fs/File)])
+
+(impl Drop FileInput
+  (drop [(f (mut FileInput))] (-> void)
+    (fs/File::close (mut (.file f)))
+    0))
+
+(deftrait Open [Self]
+  (open! [(files Self) (path (ref (StrIn Lease)))] (-> (Result FileInput host/OpenError))))
+
+(impl Open host/ReadFiles
+  (open! [(files host/ReadFiles) (path (ref (StrIn Lease)))] (-> (Result FileInput host/OpenError))
+    (match (host/open-input! (StrIn::raw path))
+      (Ok [file] (Ok (FileInput :file file)))
+      (Err [why] (Err why)))))
+
+;;; The exclusive view exposes exactly the initialized writable range.
+(defn read-into! [(in (ptr io/Reader)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))
+  (if (= (SliceMut::len dst) 0)
+      (Err (io/BufferFull))
+      (io/read-some in (primitive/cast (ptr i8) (.items dst)) (SliceMut::len dst))))
+
+(impl Source FileInput
+  (read-some! [(f (mut FileInput)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))
+    (let [r (fs/File::reader (primitive/alloc-stack io/Reader) (mut (.file f)))]
+      (read-into! r (mut dst)))))
+
+(impl Source host/Stdin
+  (read-some! [(in (mut host/Stdin)) (dst (mut (SliceMut u8)))] (-> (Result i64 io/IoError))
+    (read-into! (io/stdin) (mut dst))))
+
+(deftrait WriteFile [Self]
+  (write! [(files Self) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
+          (-> (Result i64 host/WriteError))))
 
 (impl WriteFile host/WriteFiles
-  (write! [(files host/WriteFiles) (mem (ref Lease)) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
-          (-> (Result i64 (StrIn Lease)))
-    (match (host/WriteFiles::write! files (host/heap) (StrIn::raw path) (StrIn::raw text))
-      (Ok [n] (Ok [i64 (StrIn Lease)] n))
-      (Err [why] (Err [i64 (StrIn Lease)] (kept mem why))))))
-
-;;; TEXT, which the host made on the heap, copied into MEM; the heap's copy is
-;;; given back.
-(defn kept [(mem (ref Lease)) (text String)] (-> (StrIn Lease))
-  (let [copy (StrIn::from-in [Lease] (clone mem) (primitive/cast (slice u8) text))]
-    (alloc/free [u8] (host/heap) (primitive/cast (slice u8) text))
-    copy))
+  (write! [(files host/WriteFiles) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
+          (-> (Result i64 host/WriteError))
+    (host/write-output! (StrIn::raw path) (StrIn::raw text))))
 
 ; ---- memory ---------------------------------------------------------------------------
 
@@ -110,7 +125,7 @@
      ; the glue, the host, and the checkers, which run while the program is
      ; compiled, never in it
      (modules experiments.safe-platforms.cli experiments.platforms.cli.host
-              experiments.platforms.confine safe.checking safe.check)
+              experiments.platforms.confine safe.checking safe.library safe.check)
      (entry experiments.safe-platforms.cli.platform-main)
      (requires run)
      (capabilities
@@ -118,6 +133,7 @@
        (experiments.platforms.cli.host.Stderr stderr)
        (experiments.platforms.cli.host.Stdin stdin)
        (experiments.platforms.cli.host.ReadFiles read-files)
+       (experiments.safe-platforms.cli.FileInput read-files)
        (experiments.platforms.cli.host.WriteFiles write-files))
      ; The language's runtime, which the library calls and which has no effect.
      (runtime coil.libc.memcpy coil.libc.memmove coil.libc.memset coil.libc.memcmp
@@ -134,32 +150,26 @@
     (host/start-sandbox! heap)
     (for a (iter (host/arguments heap argc argv))
       (VecIn::push! (mut args) (StrIn::from-in [Lease] (clone mem) (primitive/cast (slice u8) a))))
-    (primitive/call-ptr run args (host/io) mem)))
+    (if (= (primitive/cast i64 (signal (cast i32 SIGPIPE) (primitive/cast (ptr i8) SIG_IGN))) -1)
+        (do (io/write-str (io/stderr) "safe-cli: could not configure pipe writes\n") 70)
+        (primitive/call-ptr run args (host/io) mem))))
 
 ;;; The modules safe Coil's rules check: the application's, its dependencies',
 ;;; and the safe library's. Only the safe library's may vouch.
 (defn check [(modules Code)] (-> Code)
   (let [decl (declaration)
         own (checking/own-modules modules)
-        (mut checked) (primitive/code-list-new)
-        (mut vouchers) (primitive/code-list-new)]
+        (mut checked) (primitive/code-list-new)]
     (for m (confine/application-modules modules decl)
       (when (named? own m)
-        (push! (mut checked) m)
-        (when (safe-library? m) (push! (mut vouchers) m))))
+        (push! (mut checked) m)))
     (confine/confine modules decl)
-    (checking/check-modules modules `(~@checked) `(~@vouchers))))
+    (library/check-interface modules `(~@checked) `(experiments.safe-platforms.cli.FileInput))))
 
 (defn named? [(names Code) (name Code)] (-> bool)
   (block :found
     (for n names (when (primitive/code-eq n name) (return-from :found true)))
     false))
-
-;;; Is the module named M one of the safe library's? A module belongs to the
-;;; package its name begins with, and no other package's names begin `safe.`.
-(defn safe-library? [(m Code)] (-> bool)
-  (let [text (primitive/code-source m)]
-    (and (> (len text) 5) (= (sub text 0 5) "safe."))))
 
 (defn supply-main [(modules Code)] (-> Code) (confine/provide-main modules (declaration)))
 

@@ -34,7 +34,6 @@ class Case:
 # fields expected to differ. Even a change that closes a gap needs a review.
 BOTH_FAIL = (1, 1)
 ERROR = ("stderr",)
-OUTPUT = ("stdout",)
 RESULT = ("status", "stdout", "stderr")
 
 
@@ -49,8 +48,8 @@ def file_cases(example, first_only):
     yield Case("No final newline", path, file="café".encode())
     yield Case("CRLF", path, file=b"one\r\ntwo\r\nthree\r\n")
     yield Case("Bad first line", path, file=b"bad\xff\n", status=BOTH_FAIL, different=ERROR)
-    yield Case("Bad unread suffix", path, file=b"one\ntwo\n\xff\n", status=(0, 1), different=RESULT)
-    yield Case("65 MiB file", path, file=b"one\ntwo\n", size=65 * 1024**2, status=(0, 75), different=RESULT)
+    yield Case("Bad unread suffix", path, file=b"one\ntwo\n\xff\n")
+    yield Case("65 MiB file", path, file=b"one\ntwo\n", size=65 * 1024**2)
     yield Case("Parent directory", ("../note.txt",), status=(0, 1), different=RESULT)
 
 
@@ -77,15 +76,15 @@ def programs(examples, cli):
         Case("Missing last name", stdin=b"Ada\n", status=BOTH_FAIL),
         Case("Blank first name", stdin=b"\nTuring\n", status=BOTH_FAIL),
         Case("Blank last name", stdin=b"Alan\n\n", status=BOTH_FAIL),
-        Case("CRLF", stdin=b"Ada\r\nLovelace\r\n", different=OUTPUT),
+        Case("CRLF", stdin=b"Ada\r\nLovelace\r\n"),
     ]
     yield "stdin-pipe.roc", cli / "stdin-pipe.roc", "number_lines", [
         Case("Piped lines", stdin=b"one\ntwo\n"),
         Case("Empty input"), Case("Blank line", stdin=b"one\n\nthree\n"),
         Case("No final newline", stdin=b"one\ntwo"),
         Case("Unicode", stdin="🌱\ncafé\n".encode()),
-        Case("CRLF", stdin=b"one\r\ntwo\r\n", different=OUTPUT),
-        Case("Invalid UTF-8, then valid", stdin=b"one\n\xff\nthree\n", different=("stdout", "stderr")),
+        Case("CRLF", stdin=b"one\r\ntwo\r\n"),
+        Case("Invalid UTF-8, then valid", stdin=b"one\n\xff\nthree\n"),
     ]
     yield "LoopEffect", examples / "LoopEffect/main.roc", "sum", [
         Case("Upstream numbers.txt", stdin=(examples / "LoopEffect/numbers.txt").read_bytes()),
@@ -99,8 +98,8 @@ def programs(examples, cli):
         Case("Blank line", stdin=b"1\n\n", status=BOTH_FAIL),
         Case("Consecutive separators", stdin=b"1__2\n", status=BOTH_FAIL),
         Case("Addition overflow", stdin=b"9223372036854775807\n1\n", status=BOTH_FAIL, different=ERROR),
-        Case("CRLF", stdin=b"1\r\n2\r\n", status=(0, 1), different=RESULT),
-        Case("Invalid UTF-8, then valid", stdin=b"1\n\xff\n3\n", status=(1, 0), different=RESULT),
+        Case("CRLF", stdin=b"1\r\n2\r\n"),
+        Case("Invalid UTF-8, then valid", stdin=b"1\n\xff\n3\n", status=BOTH_FAIL, different=ERROR),
     ]
     for name, port in [("CommandLineArgsFile", "first_line"), ("Streams", "streams")]:
         yield name, examples / name / "main.roc", port, list(file_cases(examples / name, port == "first_line"))
@@ -160,8 +159,11 @@ def compare(tmp, rbin, cbin, case):
                            f"Roc {left}\nCoil {right}")
     if differences == ("files",) and (left["files"] or right["files"] != {"out.txt": b"a string!"}):
         raise RuntimeError("The read/write example left unexpected files")
-    if right["status"] == 75 and b"over its memory budget" not in right["stderr"]:
-        raise RuntimeError("The expected budget diagnostic is absent")
+    if case.different == ERROR:
+        if not left["stderr"] or not right["stderr"]:
+            raise RuntimeError(f"{case.label}: expected both programs to report the failure")
+        if b"\xff" in (case.file or case.stdin) and b"invalid UTF-8 at byte" not in right["stderr"]:
+            raise RuntimeError(f"{case.label}: missing decoding error")
     if case.args == ("../note.txt",) and b"outside the sandbox" not in right["stderr"]:
         raise RuntimeError("The expected path diagnostic is absent")
     if not left["stdout"] and not left["stderr"]:
@@ -188,9 +190,11 @@ def check_boundaries(tmp, roc, coil):
         command([coil, "check", f"src/{port}.coil", "--lint-param", f"platform.deny={deny}"],
                 APP, refusal=f"needs the authority '{deny}'")
     command([coil, "check", "src/hello.coil", "--lint-param", "platform.deny=read-files"], APP)
+    command([coil, "check", "src/sum.coil", "--lint-param", "platform.deny=read-files"], APP)
+    command([coil, "check", "src/first_line.coil", "--lint-param", "platform.deny=stdin"], APP)
     fixtures = ROOT / "tests/platforms/safe-cli/app"
     command([coil, "check", "../breaks_rules.coil"], fixtures, refusal="lent exclusively while it is lent")
-    print("Verified Roc purity, four capability refusals, an unused denial and safe borrowing.")
+    print("Verified Roc purity, four capability refusals, three unused denials and safe borrowing.")
 
 
 def run(tmp, roc, coil):

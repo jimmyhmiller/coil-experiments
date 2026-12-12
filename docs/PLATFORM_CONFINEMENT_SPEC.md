@@ -31,9 +31,12 @@ functions the application must define. A function that is not handed a
 capability, directly or inside a value it is given, cannot use it, so its
 signature lists what it does to the world.
 
-A capability holds no state. The state behind it, such as the sandbox's root
-or the store's contents, stays in the platform's own code, so the application
-has no field it could change.
+The initial capabilities are stateless. A method can return a narrower
+capability with state. In safe-cli, `ReadFiles` opens a path and returns a
+`FileInput`. It owns one open file. Both types require the `read-files`
+grant. The safe checker keeps the file field private, and ordinary ownership
+moves the input and drops it when its lifetime ends. A helper receiving a
+reader over that input has no operation for opening another path.
 
 ## The declaration
 
@@ -130,10 +133,22 @@ build.
 
 A platform that takes safe Coil (`experiments.safe-platforms.cli`) runs one
 more check in its checker, after the rules above.
-`safe.checking/check-modules` checks the modules that are both the
+`safe.library/check-interface` checks the modules that are both the
 application's (`confine/application-modules`: the program's own modules
 outside `modules`) and the program's own (`safe.checking/own-modules`). Only
-the safe library's modules (`safe.*`) may vouch with `(unsafe …)`.
+the designated safe library modules from the pinned checkout may vouch with
+`(unsafe …)`. The shared strict policy checks both the resolved module name
+and its source file. The platform adds `FileInput` to the library's opaque
+types. The reader can manage its own private cursor and buffers using
+checked operations. Neither the reader algorithms nor the CLI helpers in
+`io.coil` and `commands.coil` have permission to vouch.
+
+File reads and reads from standard input use the same generic `safe.reader`
+code. The platform supplies distinct `Source` implementations for `FileInput`
+and `Stdin`. Denying `read-files` rejects opening, reading and dropping
+`FileInput`, while a program instantiated only at `Stdin` can still run.
+Denying `stdin` permits the file-only program. `scripts/verify-platforms.sh`
+checks both directions, private fields, forged resources and live line loans.
 
 In a module that may not vouch, an `unsafe` the module's own code wrote is
 refused. That is an `unsafe` with something inside it that was written by hand

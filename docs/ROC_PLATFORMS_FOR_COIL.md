@@ -11,8 +11,8 @@ general facts about the program, as safe Coil is.
 
 What an application may do is what it is handed. A platform calls it with
 **capabilities**: values of types the platform declares, whose methods are the
-only way to do what each stands for. A function that is not given a
-`ReadFiles` cannot read a file, and its signature says so.
+only way to do what each stands for. Opening a path requires `ReadFiles`.
+A helper can take just a reader over one file that someone else opened.
 
 Four platforms ship, in `src/experiments/platforms/` and
 `src/experiments/safe-platforms/`:
@@ -24,10 +24,11 @@ Four platforms ship, in `src/experiments/platforms/` and
 | `http` | `(defn handle [(req Request) (io Io) (mem (dyn Allocator))] (-> Response))` | `Store` (the platform's key-value store), `Log` | owns the socket and the accept loop, parses HTTP, gives each request **its own arena**, emptied after the response |
 | `safe-cli` | `(defn run [(args (VecIn (StrIn Lease) Lease)) (io Io) (mem Lease)] (-> i64))` | the `cli` platform's, with methods in safe Coil's terms | what `cli` does, for an application in **safe Coil** that may not vouch with `(unsafe …)` |
 
-`scripts/verify-platforms.sh` is the gate: it builds every example, drives the
-TUI in a pseudoterminal, runs the CLI tools against the sandbox and the
-budget, serves the web app and talks to it with curl, and checks that every
-fixture the platforms must refuse is refused, with the path that explains why.
+`scripts/verify-platforms.sh` drives the TUI in a pseudoterminal, runs
+the CLI tools against the sandbox and the budget, serves the web app and
+talks to it with curl. It also checks the diagnostics for rejected programs.
+The [Roc comparison](../examples/platforms/roc-compare/README.md) has a
+separate harness that builds both languages' versions of 11 programs.
 
 ## A tour
 
@@ -76,7 +77,7 @@ its functions takes only the ones it uses. The conversion is a pure library
     (and (= (len args) 3) (= (get args 0) "render")) (render-file io mem (get args 1) (get args 2))
     (and (= (len args) 2) (= (get args 0) "stats"))
       (stats (.read-files io) (.stdout io) (.stderr io) mem (get args 1))
-    (and (= (len args) 1) (= (get args 0) "-")) (filter (.stdin io) (.stdout io) mem)
+    (and (= (len args) 1) (= (get args 0) "-")) (filter (.stdin io) (.stdout io) (.stderr io) mem)
     :else (do (cli/Stderr::print! (.stderr io) (usage)) 2)))
 ```
 
@@ -87,7 +88,7 @@ wrote 429 bytes of HTML to notes.html
 $ ./md render notes.md /tmp/x.html
 md: '/tmp/x.html' is outside the sandbox: paths are relative and have no '..'
 $ ln -s /etc out && ./md render notes.md out/x.html
-md: 'out/x.html' resolves outside the sandbox, to /private/etc
+md: 'out/x.html' resolves outside the sandbox
 $ printf '# hi\nthere *you*\n' | ./md -
 <h1>hi</h1>
 <p>there <em>you</em></p>
@@ -144,9 +145,9 @@ error: cli platform: this makes a WriteFiles, a capability: only the platform ma
 error: cli platform: 'coil.primitive.zeroed' makes a Stdin out of memory, and a capability is made only by the platform
 ```
 
-A capability holds nothing. What it may do is its type's, and the state behind
-it (the sandbox's root, the store's contents) stays the platform's, so there
-is no field to change.
+The initial capability values hold no state. The platform keeps the sandbox
+root and store contents. In safe-cli, opening a file creates an owned
+capability for that file. Its representation is private to the platform.
 
 Because authority is passed as values, a function's effects are in its
 signature, as Roc's `=>` shows them. `markdown.render` takes no capability and
@@ -371,43 +372,47 @@ commit, plus a glue module of its own, around the `cli` platform's host:
   vouch with `(unsafe …)`. An `unsafe` the application's own code wrote is
   refused, whether by hand or by one of its macros. One that a safe-library
   macro wrote around its own code, as `deffn`'s closures are, is the library's.
-- **Its capabilities** are the `cli` platform's. Traits in the glue (`Print`,
-  `ReadLine`, `ReadFile`, `WriteFile`) give them methods that take and return
-  strings in safe Coil's terms.
+- **Its capabilities** start with the five CLI grants. `Open::open!` takes
+  `ReadFiles` and returns an owned `FileInput`. `Source::read-some!` reads
+  from it or from `Stdin`. `Print` writes bytes or strings, and `WriteFile`
+  writes a named file. Each operation returns a typed result.
 - **Its memory** is a `Lease` on the platform's budgeted heap. It is the only
   allocator the application has. safe Coil's `Vec`, `Str` and `Map` take the
   heap's memory, and so are refused under the platform. `VecIn` and `StrIn`
   take the Lease's.
 
-`examples/platforms/safe-wc` is `wc`, in safe Coil:
+[Four safe filters](../examples/platforms/SAFE_TOOLS.md) share the same
+reader. `cat`, `head` and `wc` borrow blocks of bytes. `grep` uses bounded
+binary records. The [Roc comparison](../examples/platforms/roc-compare/README.md)
+uses the UTF-8 line interface, including programs that recover after a bad
+line and ones that fail immediately.
+
+The first-line helper in the [resource test](../tests/platforms/safe-cli/reader.coil)
+receives an already opened file. The reader owns it and closes it on success
+and on an early `try!` return.
 
 ```coil
-(defn run [(args (VecIn (StrIn Lease) Lease)) (io cli/Io) (mem Lease)] (-> i64)
-  …
-  (match (ReadFile::read! (.read-files io) mem name)
-    (Ok [text]
-      (let [c (count-text text)]
-        (report (.stdout io) mem c name)
-        (set! total (plus total c))))
-    …))
+(defn first! [(file FileInput) (mem (ref Lease))] (-> (Result i64 ReadError))
+  (try (let [(mut r) (Reader::new-in file (clone mem) 7)
+             next (try! (Reader::read-line! (mut r) 64))]
+         (match next
+           (Some [_] (Ok [i64 ReadError] (StrIn::len (Reader::line r))))
+           (None [] (Ok [i64 ReadError] 0))))))
 ```
 
 ```text
-$ wc a.txt b.txt
-2 4 19 a.txt
-1 2 12 b.txt
-3 6 31 total
-$ wc /etc/passwd
-wc: '/etc/passwd' is outside the sandbox: paths are relative and have no '..'
+$ printf abc | builds/platforms/wc
+0 1 3 -
+$ builds/platforms/wc /etc/passwd
+wc: /etc/passwd: path is outside the sandbox
 ```
 
-`tests/platforms/safe-cli` holds what the platform refuses: an application
-that vouches for itself, one that takes memory from the heap, one that breaks
-safe Coil's rules, and one that makes a capability, which safe Coil itself
-allows:
+The [safe CLI fixtures](../tests/platforms/safe-cli/) check borrowing,
+private reader and file state, capability construction, raw heap access
+and the restriction on `unsafe`. Representative diagnostics follow.
 
 ```text
-error: safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the platform and the safe library may
+error: safe: (unsafe …) vouches for code the checker cannot, and this module may not vouch: only the designated library modules may
 error: safe-cli platform: main -> safe-cli-fixtures.heap.run -> safe.vec.Vec::len reaches 2 externs the safe-cli platform does not provide: malloc, posix_memalign
 error: safe: this is lent exclusively while it is lent
 error: safe-cli platform: this makes a Stderr, a capability: only the platform makes them
@@ -417,9 +422,9 @@ With safe Coil, the application follows raw memory nowhere, vouches for
 nothing, and calls through no pointer. So what `confine` reads from the
 program is what the program does.
 
-## Status and limits (2026-12-10)
+## Status and limits (2026-12-12)
 
-- The gate passes on `coil 0.1.0` (commit 57486385fa0e).
+- The gate passes on `coil 0.1.0` (commit 1cef33996ec2).
 - Applications build with `stdlib = "full"`. The checker gives the guarantee,
   and it is stronger than the hermetic profile, because it follows the
   library's code instead of refusing whole namespaces.

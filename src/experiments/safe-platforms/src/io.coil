@@ -1,0 +1,145 @@
+;;; Convenience operations for the safe CLI. Checked just like the application.
+(module experiments.safe-platforms.io)
+
+(import "coil.primitive" :as primitive)
+(import "coil.io" :as io)
+(import "safe.core" :use [Droppable])
+(import "safe.alloc" :use [Lease])
+(import "safe.reader" :use [Reader Source Ending ReadError InvalidUtf8])
+(import "safe.str" :use [StrIn str-push!])
+(import "safe.vec" :use [Slice])
+(import "experiments.platforms.cli.host" :as host)
+(import "experiments.safe-platforms.cli" :use [FileInput Open Print WriteFile])
+
+(export Error
+        Opening
+        Reading
+        Writing
+        TextTooLong
+        EndOfInput
+        reader
+        open-reader!
+        read-line!
+        read-record!
+        fill!
+        read-text!
+        write!
+        write-bytes!
+        write-file!
+        emit!
+        describe
+        status)
+
+;;; Applications can propagate failures of different operations through one
+;;; try, and still match on the original error when choosing a policy.
+(defsum Error
+  (Opening [(why host/OpenError)])
+  (Reading [(why ReadError)])
+  (Writing [(why io/IoError)])
+  (TextTooLong [(limit i64)])
+  (EndOfInput))
+
+;;; Byte operations need only the fixed 64 KiB buffer. Record operations
+;;; grow separate reusable storage up to 8 MiB. Both use the application's
+;;; lease. Call safe.reader directly to choose other sizes.
+(const buffer-size 65536)
+
+(const line-limit 8388608)
+
+(defn reader [(S Source Droppable)] [(src S) (mem (ref Lease))] (-> (Reader S Lease))
+  (Reader::new-in src (clone mem) buffer-size))
+
+(defn open-reader! [(files host/ReadFiles) (mem (ref Lease)) (path (ref (StrIn Lease)))]
+  (-> (Result (Reader FileInput Lease) Error))
+  (match (Open::open! files path)
+    (Err [why] (Err (Opening why)))
+    (Ok [file] (Ok (reader file mem)))))
+
+(defn read-line! [(S Source Droppable)] [(r (mut (Reader S Lease)))] (-> (Result (Option Ending) Error))
+  (match (Reader::read-line! (mut r) line-limit)
+    (Err [why] (Err (Reading why)))
+    (Ok [ending] (Ok ending))))
+
+(defn read-record! [(S Source Droppable)] [(r (mut (Reader S Lease)))] (-> (Result (Option Ending) Error))
+  (match (Reader::read-record! (mut r) line-limit)
+    (Err [why] (Err (Reading why)))
+    (Ok [ending] (Ok ending))))
+
+(defn fill! [(S Source Droppable)] [(r (mut (Reader S Lease)))] (-> (Result i64 Error))
+  (match (Reader::fill! (mut r))
+    (Err [why] (Err (Reading why)))
+    (Ok [n] (Ok n))))
+
+;;; Opt in to collecting an entire UTF-8 document. The caller sets the cap.
+(defn read-text! [(S Source Droppable)] [(r (mut (Reader S Lease))) (mem (ref Lease)) (limit i64)]
+  (-> (Result (StrIn Lease) Error))
+  (try
+    (ensure! (>= limit 0) (Err [(StrIn Lease) Error] (TextTooLong limit)))
+    (let [(mut text) (StrIn::new-in [Lease] (clone mem))]
+      (loop (let [n (try! (fill! (mut r)))]
+              (when (= n 0) (break))
+              (ensure! (<= n (- limit (StrIn::len text)))
+                       (Err [(StrIn Lease) Error] (TextTooLong limit)))
+              (StrIn::push-slice! (mut text) (Reader::buffered r))
+              (Reader::consume! (mut r) n)))
+      (match (StrIn::utf8-error text)
+        (Some [at] (Err [(StrIn Lease) Error] (Reading (InvalidUtf8 at))))
+        (None [] (Ok [(StrIn Lease) Error] text))))))
+
+(defn write! [(W Print)] [(out W) (text (ref (StrIn Lease)))] (-> (Result i64 Error))
+  (match (Print::print! out text)
+    (Ok [n] (Ok n))
+    (Err [why] (Err (Writing why)))))
+
+(defn write-bytes! [(W Print)] [(out W) (bytes (ref (Slice u8)))] (-> (Result i64 Error))
+  (match (Print::write-bytes! out bytes)
+    (Ok [n] (Ok n))
+    (Err [why] (Err (Writing why)))))
+
+(defn write-file! [(files host/WriteFiles) (path (ref (StrIn Lease))) (text (ref (StrIn Lease)))]
+  (-> (Result i64 Error))
+  (match (WriteFile::write! files path text)
+    (Ok [n] (Ok n))
+    (Err [e] (match e (CreateFailed [why] (Err (Opening why))) (WriteFailed [why] (Err (Writing why)))))))
+
+;;; Format into a leased string. Preserve the write result.
+(defn emit! [(out Code) (mem Code) (template Code) & (args Code)] (-> Code)
+  (let [s (primitive/fresh-identifier "text")]
+    `(let [(mut ~s) (StrIn::new-in [Lease] (clone ~mem))]
+       (str-push! (mut ~s) ~template ~@args)
+       (write! ~out ~s))))
+
+;;; Final write of a command whose only remaining obligation is its exit code.
+(defn status [(wrote (Result i64 Error))] (-> i64)
+  (match wrote (Ok [_] 0) (Err [_] 1)))
+
+(defn os-message! [(s (mut (StrIn Lease))) (e io/IoError)] (-> void)
+  (match e
+    (Errno [n] (str-push! (mut s) "OS error {}" n))
+    (NotText [at] (str-push! (mut s) "invalid UTF-8 at byte {}" at))
+    (Eof [] (StrIn::push-text! (mut s) "unexpected end of input"))
+    (OutOfMemory [] (StrIn::push-text! (mut s) "out of memory"))
+    (WriteZero [] (StrIn::push-text! (mut s) "write accepted no bytes"))
+    (BufferFull [] (StrIn::push-text! (mut s) "buffer full")))
+  0)
+
+(defn describe [(mem (ref Lease)) (error Error)] (-> (StrIn Lease))
+  (let [(mut s) (StrIn::new-in [Lease] (clone mem))]
+    (match error
+      (Opening [why]
+               (match why
+                 (OutsideSandbox [] (StrIn::push-text! (mut s) "path is outside the sandbox"))
+                 (OutsideLink [] (StrIn::push-text! (mut s) "path resolves outside the sandbox"))
+                 (NotFound [] (StrIn::push-text! (mut s) "file not found"))
+                 (PermissionDenied [] (StrIn::push-text! (mut s) "permission denied"))
+                 (OpenFailed [e] (StrIn::push-text! (mut s) "open failed: ") (os-message! (mut s) e))))
+      (Reading [why]
+               (match why
+                 (InvalidUtf8 [at] (str-push! (mut s) "invalid UTF-8 at byte {}" at))
+                 (LineTooLong [limit] (str-push! (mut s) "line exceeds {} bytes" limit))
+                 (InvalidCount [count] (str-push! (mut s) "invalid read count {}" count))
+                 (ReadFailed [e] (StrIn::push-text! (mut s) "read failed: ") (os-message! (mut s) e))))
+      (Writing [why] (StrIn::push-text! (mut s) "write failed: ") (os-message! (mut s) why))
+      (TextTooLong [limit] (str-push! (mut s) "text exceeds {} bytes" limit))
+      (EndOfInput [] (StrIn::push-text! (mut s) "EndOfInput")))
+    s))

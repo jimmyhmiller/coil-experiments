@@ -7,11 +7,18 @@ sample runs.** Ten also left the same files behind. Roc deleted `out.txt` after
 reading it back. The Coil program could write it and read it, but its platform
 offers no delete operation.
 
-The most useful next change would be a **buffered reader with separate results
-for a line, end of input, and an error**. It would let a program finish after
-one line of a large file and distinguish malformed text on stdin from EOF.
+The [buffered reader](../SAFE_TOOLS.md) brought exact matches from 46 to
+**54 of 64** on the same cases. Seven more differ only in the diagnostic
+text on stderr. The remaining three concern filesystem policy and cleanup.
 
-## Two examples that expose the difference
+| On the same 64 inputs | Original ports at [5ef5422](https://github.com/jimmyhmiller/coil-experiments/commit/5ef5422) | Buffered ports |
+|---|---:|---:|
+| All fields identical | 46 | 54 |
+| Only stderr differs | 6 | 7 |
+| Other input behavior differs | 9 | 0 |
+| Path and cleanup behavior differs | 3 | 3 |
+
+## Two examples that drove the change
 
 ### Read just the first line
 
@@ -23,48 +30,45 @@ reader = File.open_reader!(Path.from_os_str(first_arg)) ? |err| FileReadFailed(f
 file_first_line_str = reader.read_line!() ? |err| FileReadFailed(first_arg, err)
 ```
 
-[Safe Coil](src/first_line.coil) receives a `ReadFiles` value and borrows a
-memory lease. The only read operation returns the entire UTF-8 file. A
-[small cursor](src/lines.coil) then walks that text.
+[Safe Coil](src/first_line.coil) opens a file with its read capability.
+The helper returns an owned copy of the one line it needs. The local reader
+closes the file on every return.
 
 ```coil
 (defn first-line! [(files cli/ReadFiles) (mem (ref Lease)) (path (ref (StrIn Lease)))]
-  (-> (Result (StrIn Lease) (StrIn Lease)))
-  (try (let [text (try! (ReadFile::read! files mem path))
-             (mut lines) (Lines :text text :at 0)]
-         (match (next-line! (mut lines) mem)
-           (Some [line] (Ok line))
-           (None [] (Err (StrIn::from-in [Lease] (clone mem) "EndOfInput")))))))
+  (-> (Result (StrIn Lease) Error))
+  (try (let [(mut r) (try! (open-reader! files mem path))]
+         (match (try! (read-line! (mut r)))
+           (Some [_] (Ok [(StrIn Lease) Error] (clone (Reader::line r))))
+           (None [] (Err [(StrIn Lease) Error] (EndOfInput)))))))
 ```
 
-Both printed the opening line of the bundled poem. On a 65 MiB file starting
-with `one` and `two` on separate lines, Roc printed `one` and exited 0. The
-Coil program asked for 68,157,440 bytes and hit its 64 MiB allocation budget
-(exit 75). A third line containing invalid UTF-8 also made Coil fail before
-printing the first line. Roc never needed to decode that third line.
+The previous port read, decoded and copied the entire file into a 64 MiB
+lease. On a 65 MiB input that caused exit 75. On an input with a malformed
+third line it failed before printing the first line. Both versions of the
+program, Roc and safe Coil, now print `one` in these cases. The new port may
+prefetch bytes beyond the delimiter, but it only validates the line asked for.
 
-The same difference affects [Streams](https://www.roc-lang.org/examples/Streams/README).
-The [Coil port](src/streams.coil) preserves the order of the effects and stops
-preparing values after two. The file still has to fit in memory. A bigger
-budget would leave the decoding difference in place.
+[Streams](src/streams.coil) borrows each line just long enough to print it.
+It stops after two lines, preserving the order of effects and ignoring a
+malformed third line. The same reader handles a blank line, CRLF, and a final
+line with no terminator.
 
 ### Sum numbers from stdin
 
 [LoopEffect](https://www.roc-lang.org/examples/LoopEffect/README) and
-[sum.coil](src/sum.coil) both printed `Sum: 178` for the published input. Both
-accepted the smallest and largest signed 64-bit values and rejected numbers
-just beyond them. Roc has `I64.from_str`. For the platform's `StrIn Lease` I
-wrote a [checked parser](src/integer.coil) that also accepts signs, binary,
-octal, hexadecimal and separators. The port checks addition explicitly.
+[sum.coil](src/sum.coil) both print `Sum: 178` for the published input.
+They accept the minimum and maximum signed 64-bit integers and reject
+numbers just beyond them. Safe Coil's `parse-integer` works on a borrowed
+`StrIn Lease`. The program checks for overflow before adding.
 
-Try the three lines `1`, the single invalid byte `0xff`, and `3`. Roc reported
-the decoding error and exited 1. **Safe Coil printed `Sum: 1` and exited 0.**
-The [CLI host](../../../src/experiments/platforms/cli/host.coil) maps every
-`coil.io/read-line` error to `None`, the same value as EOF. The safe interface
-returns `Option`, so the application cannot recover the error. The existing
-[safe word counter](../safe-wc/src/wc.coil) also reports a partial result.
-With Windows line endings, the CLI host strips only LF, leaving CR in the
-number. Roc removes both.
+For three lines containing `1`, the invalid byte `0xff`, and `3`, the
+original Coil port printed `Sum: 1` and exited 0. The host represented both
+a read error and EOF as `None`. The reader now returns a typed error. Both
+programs exit 1 without a partial sum, with different diagnostic wording.
+[Line numbering](src/number_lines.coil) can report the same decoding error
+and continue with line three. That program matches Roc byte for byte, even
+on malformed input. All three CRLF cases now match.
 
 ## What matched
 
@@ -76,46 +80,37 @@ only to the selected inputs.
 
 | Roc source | Safe Coil port | Exact cases | Roc lines | Coil entry lines | What the cases exercise |
 |---|---|---:|---:|---:|---|
-| [HelloWorld][hello] | [hello](src/hello.coil) | 1/1 | 7 | 9 | Standard output |
-| [CommandLineArgs][args] | [args](src/args.coil) | 6/6 | 17 | 26 | No arguments, Unicode, quoting and extra arguments |
-| [FizzBuzz][fizz] | [fizz_buzz](src/fizz_buzz.coil) | 1/1 | 27 | 20 | Full sequence of 100 values |
-| [LeastSquares][least] | [least_squares](src/least_squares.coil) | 1/1 | 20 | 17 | Search to 501 |
-| [hello.roc][greet] | [greet](src/greet.coil) | 4/4 | 16 | 13 | Default and explicit names |
-| [stdin-basic.roc][basic] | [prompt](src/prompt.coil) | 6/7 | 23 | 20 | Two prompts, absent and empty input |
-| [stdin-pipe.roc][pipe] | [number_lines](src/number_lines.coil) | 5/7 | 23 | 16 | Blank lines, final line without LF, bad UTF-8 |
-| [LoopEffect][sum] | [sum](src/sum.coil) | 11/14 | 39 | 27 | Signed parsing, EOF, invalid input and overflow |
-| [CommandLineArgsFile][first] | [first_line](src/first_line.coil) | 5/11 | 28 | 26 | First line, read failures, path policy and size |
-| [Streams][streams] | [streams](src/streams.coil) | 6/11 | 53 | 32 | Effect order, first two lines and the unread suffix |
-| [file-read-write.roc][write] | [round_trip](src/round_trip.coil) | 0/1 | 15 | 19 | File contents and cleanup |
-| **Total** | | **46/64** | **268** | **225** | |
+| [HelloWorld][hello] | [hello](src/hello.coil) | 1/1 | 7 | 8 | Standard output |
+| [CommandLineArgs][args] | [args](src/args.coil) | 6/6 | 17 | 24 | No arguments, Unicode, quoting and extra arguments |
+| [FizzBuzz][fizz] | [fizz_buzz](src/fizz_buzz.coil) | 1/1 | 27 | 19 | Full sequence of 100 values |
+| [LeastSquares][least] | [least_squares](src/least_squares.coil) | 1/1 | 20 | 16 | Search to 501 |
+| [hello.roc][greet] | [greet](src/greet.coil) | 4/4 | 16 | 12 | Default and explicit names |
+| [stdin-basic.roc][basic] | [prompt](src/prompt.coil) | 7/7 | 23 | 30 | Two prompts, absent and empty input |
+| [stdin-pipe.roc][pipe] | [number_lines](src/number_lines.coil) | 7/7 | 23 | 32 | Blank lines, final line without LF, bad UTF-8 |
+| [LoopEffect][sum] | [sum](src/sum.coil) | 12/14 | 39 | 39 | Signed parsing, EOF, invalid input and overflow |
+| [CommandLineArgsFile][first] | [first_line](src/first_line.coil) | 7/11 | 28 | 24 | First line, read failures, path policy and size |
+| [Streams][streams] | [streams](src/streams.coil) | 8/11 | 53 | 33 | Effect order, first two lines and the unread suffix |
+| [file-read-write.roc][write] | [round_trip](src/round_trip.coil) | 0/1 | 15 | 18 | File contents and cleanup |
+| **Total** | | **54/64** | **268** | **255** | |
 
-Of the 18 cases with differences, six had the same exit status, stdout and
-files, with different error text on stderr. The other 12 break down as follows.
+The seven stderr differences concern addition overflow, invalid input,
+missing files and the first-line example's empty file. Two trials read
+`../note.txt`. Roc basic-cli permitted those paths. Coil confines files to
+the working directory. The final trial left `out.txt` after reading it back
+because the platform grants no delete operation.
 
-| Difference | Cases | Why |
-|---|---:|---|
-| CRLF on stdin | 3 | The carriage return survives in Coil |
-| Invalid UTF-8 on stdin | 2 | The CLI host returns end of input |
-| Invalid text beyond requested lines | 2 | The CLI host validates the whole file |
-| 65 MiB file | 2 | The file exceeds the memory lease's budget |
-| Reading `../note.txt` | 2 | Intentional policy. Coil keeps reads under the working directory. Roc basic-cli permitted the test file |
-| Cleanup | 1 | Write access does not include deletion |
+**Source cost.** The earlier ports had 225 entry lines plus 78 lines of
+local parsing, formatting and line-handling helpers. The current ports
+have 255 entry lines and use the shared libraries. Their ten-line package
+manifest is separate. Counts exclude both languages' libraries and hosts,
+blank lines, full-line comments and Roc's single-line `expect` tests. The
+runner also executes those nine tests. The counts measure application code
+and depend on layout, imports and the choice of interfaces.
 
-**Source cost.** The entry files reuse [formatting](src/output.coil) (11 lines),
-the [line cursor](src/lines.coil) (19), and the [integer parser](src/integer.coil)
-(48). Counting each once gives **303 Coil lines versus 268 Roc lines**, plus ten
-lines of shared [Coil.toml](Coil.toml). Counts include imports, declarations
-and application headers. They exclude blank lines, full-line comments and
-Roc's single-line `expect` tests. The runner also executes those nine tests.
-The ports preserve Roc usage hints to make the output comparable. Some use
-ordinary loops where Roc uses iterators. The line counts also reflect what the
-interfaces expose. For example, safe-cli does not let the app handle print
-errors. Fewer lines can mean less error handling.
-
-**Native binaries.** On this Mac the safe Coil executables occupied 52.8–70.4 KiB
-each. The four Roc echo executables occupied about 66 KiB each, and the seven Roc
-basic-cli executables about 2.2 MiB each. These are unmodified compiler outputs
-from different hosts with different features. They measure file size only.
+**Native binaries.** On this Mac the safe Coil executables occupied 53.2–87.6 KiB
+each. The four Roc echo executables occupied about 66 KiB each, and the seven
+Roc basic-cli executables about 2.2 MiB each. The hosts differ in scope. These
+numbers measure file size only.
 
 ## Platform and ownership checks
 
@@ -124,8 +119,9 @@ type `Str => {}`. In the Coil code, `first-line!` takes a read capability and
 `sum!` takes stdin. The application entry receives all five available
 capabilities in `Io`. It can pass just the one a helper needs.
 
-I checked that denying `read-files` lets Hello World compile and rejects the
-reader at `ReadFile::read!`. Denying `stdout`, `stdin` and `write-files` also
+Denying `read-files` lets Hello World and the stdin-only sum compile and
+rejects `Open::open!` in the first-line program. Denying `stdin` still permits
+that file-only program. Denying `stdout`, `stdin` and `write-files` also
 rejected the corresponding programs. The same build configuration refused
 [mutating a vector while a reference to an element is live](../../../tests/platforms/safe-cli/breaks_rules.coil).
 That last result comes from safe Coil's ownership checker. It is separate from
@@ -172,9 +168,8 @@ Measured December 12, 2026 on macOS arm64 with `roc build --opt=speed` and
 `coil build --release`. The [published examples](https://www.roc-lang.org/examples/)
 use [roc-lang/examples at 0e48617][examples]. Four more programs come from
 [roc-lang/basic-cli at 5838246][cli]. The platform URLs select basic-cli 0.28.1
-where applicable. Coil was `1cef33996ec2`, the platforms were from `c258911`,
-and [the safe platform manifest](../../../src/experiments/safe-platforms/Coil.toml)
-pins `safe-coil` at `0c7ce3b`.
+where applicable. Coil was `1cef33996ec2`. The [safe platform manifest](../../../src/experiments/safe-platforms/Coil.toml)
+pins [safe-coil at fcb79f9](https://github.com/jimmyhmiller/safe-coil/commit/fcb79f92c31888ace4cf6e2f91e4ac99a3b25005).
 
 [examples]: https://github.com/roc-lang/examples/tree/0e4861707807274b2772ff37128f0fa87a78a5cb/examples
 [cli]: https://github.com/roc-lang/basic-cli/tree/5838246e64074af9ecba1e9e0b749cd914cce57f/examples

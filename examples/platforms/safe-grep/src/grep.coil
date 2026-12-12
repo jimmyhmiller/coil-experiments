@@ -1,0 +1,136 @@
+(module safe-grep.grep)
+(import "safe.alloc" :use [Lease])
+(import "safe.str" :use [StrIn str-push! parse-decimal])
+(import "safe.vec" :use [VecIn])
+(import "safe.reader" :use [Reader Source])
+(import "experiments.platforms.cli.host" :as cli)
+(import "safe.core" :use [Droppable])
+(import "experiments.safe-platforms.commands" :use [inputs!])
+(import "experiments.safe-platforms.io" :use [Error read-record! write! emit!])
+(import "safe-grep.pattern" :use [Pattern compile matches!])
+
+;;; Match bytes (like grep -a in the C locale). Only LF separates records.
+;;; Status 0 means a selected line, 1 no match, 2 an error.
+(defstruct Options
+  [(fixed bool)
+   (fold bool)
+   (whole bool)
+   (invert bool)
+   (quiet bool)
+   (count bool)
+   (number bool)
+   (labels bool)
+   (hide bool)
+   (limit i64)])
+
+(defstruct Grep [(opts Options) (pattern Pattern) (found bool)])
+
+(defn show! [(opts Options)
+             (name (ref (StrIn Lease)))
+             (n i64)
+             (line (ref (StrIn Lease)))
+             (buf (mut (StrIn Lease)))
+             (out cli/Stdout)]
+  (-> (Result i64 Error))
+  (StrIn::truncate! (mut buf) 0)
+  (when (.labels opts) (str-push! (mut buf) "{}:" name))
+  (when (.number opts) (str-push! (mut buf) "{}:" n))
+  (StrIn::push-slice! (mut buf) (StrIn::slice line 0 (StrIn::len line)))
+  (StrIn::push! (mut buf) #\newline)
+  (write! out buf))
+
+(defn process! [(S Source Droppable)] [(state (mut Grep))
+                                       (r (mut (Reader S Lease)))
+                                       (label (ref (StrIn Lease)))
+                                       (out cli/Stdout)
+                                       (mem (ref Lease))]
+  (-> (Result bool Error))
+  (try (let [opts (.opts state)
+             (mut n) 0
+             (mut count) 0
+             (mut buf) (StrIn::new-in [Lease] (clone mem))]
+         (while (< count (.limit opts))
+           (match (try! (read-record! (mut r)))
+             (None [] (break))
+             (Some [_]
+                   (set! n (+ n 1))
+                   (let [line (Reader::line r)]
+                     (when (!= (matches! (mut (.pattern state)) line) (.invert opts))
+                       (set! (.found state) true)
+                       (set! count (+ count 1))
+                       (when (.quiet opts) (return-from :try (Ok [bool Error] true)))
+                       (unless (.count opts) (try! (show! opts label n line (mut buf) out))))))))
+         (when (and (.count opts) (not (.quiet opts)))
+           (if (.labels opts)
+               (try! (emit! out mem "{}:{}\n" label count))
+               (try! (emit! out mem "{}\n" count))))
+         (Ok false))))
+
+(defn options! [(o (mut Options)) (args (ref (VecIn (StrIn Lease) Lease)))] (-> i64)
+  (block
+    :done
+      (let [(mut i) 0
+            n (VecIn::len args)]
+        (while (< i n)
+          (let [arg (VecIn::at args i)]
+            (when (or (< (StrIn::len arg) 2) (!= (StrIn::byte arg 0) #\-))
+              (return-from :done i))
+            (when (or (StrIn::eq-text? arg "--") (StrIn::eq-text? arg "-e"))
+              (return-from :done (+ i 1)))
+            (if (StrIn::eq-text? arg "-m")
+                (do
+                  (set! i (+ i 1))
+                  (when (= i n) (return-from :done -1))
+                  (match (parse-decimal (VecIn::at args i))
+                    (Some [limit]
+                          (when (< limit 0) (return-from :done -1))
+                          (set! (.limit o) limit))
+                    (None [] (return-from :done -1))))
+                (for j (range 1 (StrIn::len arg))
+                  (case (StrIn::byte arg j)
+                    #\F (set! (.fixed o) true)
+                    #\i (set! (.fold o) true)
+                    #\x (set! (.whole o) true)
+                    #\v (set! (.invert o) true)
+                    #\c (set! (.count o) true)
+                    #\n (set! (.number o) true)
+                    #\q (set! (.quiet o) true)
+                    #\H (do (set! (.labels o) true) (set! (.hide o) false))
+                    #\h (do (set! (.hide o) true) (set! (.labels o) false))
+                    (return-from :done -1)))))
+          (set! i (+ i 1)))
+        -1)))
+
+(defn run [(args (VecIn (StrIn Lease) Lease)) (io cli/Io) (mem Lease)] (-> i64)
+  (let [(mut opts)
+          (Options
+            :fixed false
+            :fold false
+            :whole false
+            :invert false
+            :quiet false
+            :count false
+            :number false
+            :labels false
+            :hide false
+            :limit 9223372036854775807)
+        at (options! (mut opts) args)]
+    (if (or (< at 0) (>= at (VecIn::len args)))
+        (do (emit! (.stderr io) mem "usage: grep [-FicnvxqHh] [-m COUNT] [-e | --] PATTERN [FILE ...]\n") 2)
+        (let [start (+ at 1)]
+          (when (and (not (.hide opts)) (> (- (VecIn::len args) start) 1))
+            (set! (.labels opts) true))
+          (match (compile (VecIn::at args at) (.fixed opts) (.fold opts) (.whole opts) mem)
+            (Err [pos] (emit! (.stderr io) mem "grep: invalid or unsupported pattern at byte {}\n" pos) 2)
+            (Ok [pattern]
+                (let [(mut grep)
+                        (Grep
+                          :opts opts
+                          :pattern pattern
+                          :found false)
+                      ok (inputs! process! (mut grep) args start io mem "grep")]
+                  (cond
+                    (and (.quiet opts) (.found grep)) 0
+                    (not ok) 2
+                    (.found grep) 0
+                    :else 1))))))))
