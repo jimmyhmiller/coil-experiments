@@ -15,7 +15,7 @@ Unicode character classes, `caseInsensitive`, `applySyntactic`, `ListOf`, and
 Run the end-to-end bootstrap gate through the reader provider with:
 
 ```sh
-coil run tests/ohm/ohm-grammar.ohm --use experiments.ohm.lang
+coil run tests/ohm/ohm-grammar.ohm --use experiments.ohm.lang/reader
 ```
 
 `--use` loads the Ohm metaprogram, which reads the grammar, emits ordinary Coil
@@ -50,7 +50,7 @@ metaprogram. A normal Coil file can contain a top-level declaration such as:
 Compile and run it with:
 
 ```sh
-coil run example.coil --use experiments.ohm.builder-lang
+coil run example.coil --use experiments.ohm.builder-lang/reader
 ```
 
 The provider reads ordinary Coil, replaces `build-ohm-grammar` at read time,
@@ -73,7 +73,7 @@ and `ProtoBuiltInRules`. See
 `docs/ohm-conformance.md` for the current official-suite coverage and the exact
 remaining compatibility work.
 
-For differential auditing, `--use experiments.ohm.cst` prints an unambiguous
+For differential auditing, `--use experiments.ohm.cst/reader` prints an unambiguous
 recursive CST signature for every successful fixture directive. Run the whole
 corpus against the pinned upstream implementation with:
 
@@ -131,7 +131,7 @@ node tests/ohm/upstream-stored-attributes-differential.mjs /path/to/pinned/ohm
 They currently report 5/5 and 6/6 exact comparisons. Generic stored attributes
 accept arbitrary Coil values through `experiments.ohm.generic-stored-attributes`.
 
-`--use experiments.ohm.trace` similarly executes the fixture's trace
+`--use experiments.ohm.trace/reader` similarly executes the fixture's trace
 directives and prints the complete trace tree. Its 13 translated upstream
 cases are byte-for-byte identical to Ohm 17.2.1, including failed-branch
 bindings, memo replay, sparse left-recursion children, and terminating
@@ -140,7 +140,7 @@ left-recursion entries.
 Persistent semantics recipes use the same metaprogram workflow:
 
 ```sh
-coil run semantics.recipe.json --use experiments.ohm.semantics-recipe
+coil run semantics.recipe.json --use experiments.ohm.semantics-recipe/reader
 ```
 
 The generated module exposes `make-semantics`. Recipes embed the ordinary

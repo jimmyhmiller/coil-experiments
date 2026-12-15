@@ -22,7 +22,7 @@ A reader provider that compiles raw `.bf` bytes to a complete Coil module at
 compile time — direct tape operations and native loops, no interpreter.
 
 ```sh
-coil run tests/brainfuck/hello.bf --use experiments.brainfuck.lang
+coil run tests/brainfuck/hello.bf --use experiments.brainfuck.lang/reader
 coil run experiments.brainfuck.lang tests/brainfuck/hello.bf   # print the emitted Coil
 ```
 
@@ -55,7 +55,7 @@ blocks, expressions, traits, imports, and control flow. A lossless structural
 Rust-like notation represents every Coil form without embedding native Coil,
 while dedicated surface syntax makes common forms pleasant to write. The
 integration gate converts, builds, and runs a full copy
-of the Coil compiler through one `--use experiments.rust-like.lang`. See
+of the Coil compiler through one `--use experiments.rust-like.lang/reader`. See
 [`src/dialects/rust-like/README.md`](src/dialects/rust-like/README.md).
 
 ### `src/apps/` — applications

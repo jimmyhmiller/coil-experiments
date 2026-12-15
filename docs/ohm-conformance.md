@@ -93,7 +93,7 @@ default start rule, sorted rule names, descriptions, formals, and normalized
 expression strings. Consequently redundant grouping, whitespace, and rule
 declaration order do not affect equality, while changed descriptions, default
 starts, lineage, or rule sets do. The fingerprint can be inspected with
-`--use experiments.ohm.grammar-fingerprint`.
+`--use experiments.ohm.grammar-fingerprint/reader`.
 
 `grammar-pexprs` exposes the public parsing-expression graph for every effective
 rule, including inherited and overridden definitions. Nodes retain their Ohm
@@ -155,7 +155,7 @@ Recipe-generated grammars expose `to-recipe`; every recipe fixture checks an
 exact byte-for-byte round trip. Grammars compiled directly from `.ohm` also
 expose `to-recipe`; its valid JSON retains the exact source, effective grammar
 name, and default start rule and can be fed back to
-`--use experiments.ohm.recipe` to regenerate the parser. Its structural
+`--use experiments.ohm.recipe/reader` to regenerate the parser. Its structural
 grammar recipe is byte-identical to the pinned upstream serializer across all
 120 conformance grammars for which upstream `toRecipe` succeeds.
 
@@ -168,7 +168,7 @@ a child-grammar match. Action objects and name slices retain their normal Coil
 lifetimes. A separate persistent recipe format now stores the grammar recipe,
 semantics name, ordered operation/attribute definitions, formal counts,
 inheritance/extension flags, and deduplicated Coil action preambles plus
-constructor expressions. `--use experiments.ohm.semantics-recipe` recompiles
+constructor expressions. `--use experiments.ohm.semantics-recipe/reader` recompiles
 the grammar and action source, reconstructs an independently executable
 registry, and exposes `make-semantics`. Empty recipes round-trip byte-for-byte;
 the action fixture executes a reconstructed operation against a reconstructed
@@ -181,8 +181,8 @@ process-local pointer.
 compiles an ordinary Ohm grammar and writes its JSON recipe to stdout:
 
 ```sh
-coil run grammar.ohm --use experiments.ohm.to-recipe > grammar.recipe.json
-coil run grammar.recipe.json --use experiments.ohm.recipe
+coil run grammar.ohm --use experiments.ohm.to-recipe/reader > grammar.recipe.json
+coil run grammar.recipe.json --use experiments.ohm.recipe/reader
 ```
 
 The emitted structure includes terminals, ranges, applications, parameters,
@@ -262,7 +262,7 @@ Every successful directive is additionally compared as a complete CST against
 the pinned build. The signature includes every constructor name, ordered child,
 iteration wrapper, node source string, and absolute UTF-16 source interval. All 243 successful directive trees
 across the 145 positive fixtures currently match exactly. This differential is
-run through `--use experiments.ohm.cst`; the provider changes only the generated
+run through `--use experiments.ohm.cst/reader`; the provider changes only the generated
 fixture entry point, while parsing and CST construction use the production Coil
 runtime.
 
@@ -283,9 +283,9 @@ Run the current suite with:
 
 ```sh
 for fixture in tests/ohm/conformance/*.ohm; do
-  coil run "$fixture" --use experiments.ohm.lang || exit 1
+  coil run "$fixture" --use experiments.ohm.lang/reader || exit 1
 done
-coil run tests/ohm/ohm-grammar.ohm --use experiments.ohm.lang
+coil run tests/ohm/ohm-grammar.ohm --use experiments.ohm.lang/reader
 ```
 
 For a newline-delimited, unambiguous CST signature of every successful fixture
@@ -293,7 +293,7 @@ directive, replace the provider with `experiments.ohm.cst`.
 
 Negative grammar-construction and matcher-lifecycle fixtures are in
 `tests/ohm/errors`; each is expected to fail through the same
-`--use experiments.ohm.lang` path with the corresponding Ohm-style diagnostic.
+`--use experiments.ohm.lang/reader` path with the corresponding Ohm-style diagnostic.
 The 43 construction fixtures that have direct equivalents exercised by the
 pinned JavaScript API, two namespace failures, and five dynamic matcher
 failures are also compared against upstream in full: line and

@@ -17,7 +17,7 @@ coil test tests/wasm/decoder_test.coil
 Raw binaries use the standard reader-provider path:
 
 ```sh
-coil run module.wasm --use experiments.wasm.lang
+coil run module.wasm --use experiments.wasm.lang/reader
 ```
 
 Imported WASM modules use the ordinary project reader mapping and expose
@@ -278,7 +278,7 @@ An individual exported integer function can be checked through the same reader
 entry path:
 
 ```sh
-coil run module.wasm --use experiments.wasm.lang -- \
+coil run module.wasm --use experiments.wasm.lang/reader -- \
   --assert-i32 add 42 20 22
 ```
 

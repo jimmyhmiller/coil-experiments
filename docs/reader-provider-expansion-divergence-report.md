@@ -90,7 +90,7 @@ Now execute the same consumer through its registered provider:
 
 ```sh
 coil run tests/ohm/match-node-public-dump-runtime.coil \
-  --use experiments.ohm.builder-lang \
+  --use experiments.ohm.builder-lang/reader \
   --backend arm64 | tail -1
 ```
 

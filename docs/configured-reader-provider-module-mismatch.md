@@ -49,7 +49,7 @@ error: [readers] provider module 'experiments.ohm.cst' does not declare a reader
 The same declaration works through the established CLI path:
 
 ```sh
-coil run some-file.ohm --use experiments.ohm.cst
+coil run some-file.ohm --use experiments.ohm.cst/reader
 ```
 
 ### Local-wrapper reproduction

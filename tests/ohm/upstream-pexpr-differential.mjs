@@ -132,7 +132,7 @@ for (const name of fixtures) {
   fs.writeFileSync(temporaryFixture, source);
   const coil = spawnSync(
     'coil',
-    ['run', temporaryFixture, '--use', 'experiments.ohm.pexpr-dump', '--backend', 'arm64'],
+    ['run', temporaryFixture, '--use', 'experiments.ohm.pexpr-dump/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   fs.rmSync(temporaryDirectory, {recursive: true});
@@ -152,7 +152,7 @@ for (const name of fixtures) {
   const expected = signature(finalGrammar(source));
   const coil = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.namespace-pexpr-dump', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.namespace-pexpr-dump/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = coil.status === 0 ? coil.stdout.trim() : coil.stderr || coil.stdout;

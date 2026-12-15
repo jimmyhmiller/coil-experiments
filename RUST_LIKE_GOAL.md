@@ -162,10 +162,10 @@ separate wrapper pretending to be a reader.
 All Rust-like fixtures must compile and run successfully:
 
 ```sh
-coil run tests/rust/structured.coilrs --use experiments.rust-like.lang
-coil run tests/rust/surface.coilrs --use experiments.rust-like.lang
-coil run tests/rust/advanced.coilrs --use experiments.rust-like.lang
-coil run tests/rust/ffi.coilrs --use experiments.rust-like.lang
+coil run tests/rust/structured.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/surface.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/advanced.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/ffi.coilrs --use experiments.rust-like.lang/reader
 coil run tests/rust/embedded.coil
 ```
 
@@ -204,7 +204,7 @@ The converted checkout must then build its compiler from the converted
 
 ```sh
 coil build src/compiler/main_a64.coilrs \
-    --use experiments.rust-like.lang \
+    --use experiments.rust-like.lang/reader \
     -o /tmp/coil-rust-like
 ```
 

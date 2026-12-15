@@ -31,20 +31,20 @@ coil check src/dialects/rust-like/converter.coil
 coil check src/dialects/rust-like/tree.coil
 coil check src/dialects/rust-like/audit.coil
 coil check src/dialects/rust-like/audit-lang.coil
-coil run tests/rust/structured.coilrs --use experiments.rust-like.lang
-coil run tests/rust/surface.coilrs --use experiments.rust-like.lang
-coil run tests/rust/advanced.coilrs --use experiments.rust-like.lang
-coil run tests/rust/ffi.coilrs --use experiments.rust-like.lang
-coil run tests/rust/control.coilrs --use experiments.rust-like.lang
-coil run tests/rust/imports.coilrs --use experiments.rust-like.lang
-coil run tests/rust/complete.coilrs --use experiments.rust-like.lang
+coil run tests/rust/structured.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/surface.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/advanced.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/ffi.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/control.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/imports.coilrs --use experiments.rust-like.lang/reader
+coil run tests/rust/complete.coilrs --use experiments.rust-like.lang/reader
 coil run tests/rust/embedded.coil
 coil run tests/rust/syntax_assertions.coil
 
 audit=$(mktemp -d /tmp/rust-like-coil-test.XXXXXX)
-coil run tests/rust/native_roundtrip.coil --use experiments.rust-like.convert > "$audit/native.coilrs"
+coil run tests/rust/native_roundtrip.coil --use experiments.rust-like.convert/reader > "$audit/native.coilrs"
 coil run experiments.rust-like.lang "$audit/native.coilrs" > "$audit/restored.coil"
-coil run "$audit/restored.coil" --use experiments.rust-like.convert > "$audit/reconverted.coilrs"
+coil run "$audit/restored.coil" --use experiments.rust-like.convert/reader > "$audit/reconverted.coilrs"
 diff -u "$audit/native.coilrs" "$audit/reconverted.coilrs"
 coil dump-read tests/rust/native_roundtrip.coil | sed -E 's/@[0-9]+:[0-9]+:[0-9]+:[0-9]+//g' > "$audit/original.dump"
 coil dump-read "$audit/restored.coil" | sed -E 's/@[0-9]+:[0-9]+:[0-9]+:[0-9]+//g' > "$audit/restored.dump"
@@ -102,7 +102,7 @@ if [ "${1-}" = "--compiler-copy" ]; then
             fi
             error_file=$(mktemp /tmp/rust-like-audit-error.XXXXXX)
             cd "$RUST_LIKE_AUDIT_ROOT"
-            if ! coil check "$file" --use experiments.rust-like.audit \
+            if ! coil check "$file" --use experiments.rust-like.audit/reader \
                     >/dev/null 2>"$error_file"; then
                 printf "%s\n" "$relative" >> "$RUST_LIKE_AUDIT_FAILURES"
                 sed -n '1,20p' "$error_file" >&2
@@ -162,7 +162,7 @@ if [ "${1-}" = "--compiler-copy" ]; then
 $(find "$compiler_source/src" "$compiler_source/tests" -type f -name '*.coil' | sort)
 EOF
     (cd "$converted" && coil build src/compiler/main_a64.coilrs \
-        --use experiments.rust-like.lang -o "$candidate")
+        --use experiments.rust-like.lang/reader -o "$candidate")
     (cd "$converted" && "$candidate" --version)
     mkdir -p "$converted/build/bin"
     cp "$candidate" "$checkout_candidate"

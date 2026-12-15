@@ -56,7 +56,7 @@ const coil = spawnSync(
     'run',
     'tests/ohm/generic-stored-attributes-runtime.coil',
     '--use',
-    'experiments.ohm.builder-lang',
+    'experiments.ohm.builder-lang/reader',
     '--backend',
     'arm64',
   ],

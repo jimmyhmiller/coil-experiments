@@ -35,7 +35,7 @@ for (const name of fs.readdirSync(fixtureDirectory).filter(name => name.endsWith
 
   const result = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.lang', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.lang/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = (result.stderr || result.stdout)
@@ -64,7 +64,7 @@ for (const name of ['duplicate.ohm', 'undeclared.ohm']) {
   }
   const result = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.namespace', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.namespace/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = (result.stderr || result.stdout).trim().replace(/^error: /, '').trim();
@@ -91,7 +91,7 @@ for (const {name, input, startRule} of [
   }
   const result = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.lang', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.lang/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = (result.stderr || result.stdout)
@@ -118,7 +118,7 @@ for (const {name, input, startRule} of [
   }:${Buffer.from(node.sourceString).toString('hex')})`;
   const result = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.cst', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.cst/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = (result.stdout || result.stderr).trim();

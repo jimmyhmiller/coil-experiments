@@ -38,7 +38,7 @@ const differences = [];
 for (let index = 0; index < filenames.length; index++) {
   const coil = spawnSync(
     'coil',
-    ['run', filenames[index], '--use', 'experiments.ohm.action-template-dump', '--backend', 'arm64'],
+    ['run', filenames[index], '--use', 'experiments.ohm.action-template-dump/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   const actual = coil.status === 0 ? coil.stdout : coil.stderr || coil.stdout;
@@ -72,7 +72,7 @@ for (let index = 0; index < defaultCases.length; index++) {
   fs.writeFileSync(filename, caseSource);
   const coil = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.grammar-dump', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.grammar-dump/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   fs.rmSync(caseDirectory, {recursive: true});

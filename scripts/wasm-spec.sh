@@ -91,7 +91,7 @@ run_integer_suite() {
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
   count=$(jq '[.commands[] | select(.type == "assert_return")] | length' "$json")
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
   rm -f "$args_file"
   trap - EXIT HUP INT TERM
@@ -112,7 +112,7 @@ test_integers() {
     dir=${json%/*}
     wasm="$dir/script.0.wasm"
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected integer validation failure from $kind/$file" >&2
         exit 1
@@ -131,7 +131,7 @@ test_integers() {
     ' "$json" > "$args_file"
     while IFS= read -r line; do
       set -- $line
-      if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
            --invoke-scalar "$@" > "$failure_out" 2>&1; then
         echo "error: expected integer trap from $kind export $1" >&2
         exit 1
@@ -186,7 +186,7 @@ run_float_batch() {
           (.action.args[].value)
       ' "$json" > "$args_file"
     fi
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- "$mode" < "$args_file"
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- "$mode" < "$args_file"
     rm -f "$args_file"
     trap - EXIT HUP INT TERM
     offset=$((offset + 200))
@@ -214,7 +214,7 @@ test_floats() {
     json="$prepared/$kind/script.json"
     dir=${json%/*}
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected float validation failure from $kind/$file" >&2
         exit 1
@@ -260,7 +260,7 @@ test_conversions() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     rm -f "$args_file"
     trap - EXIT HUP INT TERM
@@ -289,7 +289,7 @@ test_conversions() {
           mode="--assert-scalar-arithmetic-nan-batch"
           arithmetic_count=$((arithmetic_count + $(jq --arg kind "$kind" '[.commands[] | select(.type == "assert_return_arithmetic_nan" and .expected[0].type == $kind)] | length' "$json")))
         fi
-        xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+        xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
           "$mode" < "$nan_args"
       fi
     done
@@ -304,7 +304,7 @@ test_conversions() {
   invalid_count=0
   dir=${json%/*}
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$invalid_out" 2>&1; then
       echo "error: expected conversion validation failure from $file" >&2
       exit 1
@@ -331,7 +331,7 @@ test_conversions() {
   ' "$json" > "$trap_args"
   while IFS= read -r line; do
     set -- $line
-    if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
          --invoke-scalar "$@" > "$trap_out" 2>&1; then
       echo "error: expected WebAssembly trap from conversion export $1" >&2
       exit 1
@@ -354,7 +354,7 @@ test_memory() {
     exit 1
   }
   coil_bin=${COIL:-coil}
-  "$coil_bin" run "$root/tests/wasm/memory.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$root/tests/wasm/memory.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch \
     data i32 67305985 0 \
     size i32 1 0 \
@@ -379,7 +379,7 @@ test_memory() {
       (.action.args | length | tostring),
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
   rm -f "$args_file"
   trap - EXIT HUP INT TERM
@@ -404,7 +404,7 @@ test_memory() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     rm -f "$args_file"
     trap - EXIT HUP INT TERM
@@ -414,7 +414,7 @@ test_memory() {
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected memory_size validation failure from $file" >&2
       exit 1
@@ -440,7 +440,7 @@ test_tables() {
     exit 1
   }
   coil_bin=${COIL:-coil}
-  "$coil_bin" run "$root/tests/wasm/table.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$root/tests/wasm/table.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch \
     dispatch i32 42 3 i32 1 i32 20 i32 22 \
     dispatch i32 42 3 i32 2 i32 64 i32 22
@@ -461,7 +461,7 @@ test_tables() {
       (.action.args | length | tostring),
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
   echo "call_indirect assert_return: 103 checks passed"
 
@@ -474,7 +474,7 @@ test_tables() {
   trap_count=0
   while IFS= read -r line; do
     set -- $line
-    if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
          --invoke-scalar "$@" > "$trap_out" 2>&1; then
       echo "error: expected WebAssembly trap from call_indirect export $1" >&2
       exit 1
@@ -488,7 +488,7 @@ test_tables() {
   done < "$args_file"
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$trap_out" 2>&1; then
       echo "error: expected call_indirect validation failure from $file" >&2
       exit 1
@@ -501,7 +501,7 @@ test_tables() {
   done
   malformed_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$trap_out" 2>&1; then
       echo "error: expected malformed call_indirect rejection from $file" >&2
       exit 1
@@ -514,7 +514,7 @@ test_tables() {
   done
   jq -r '.commands[] | select(.type == "assert_exhaustion") | .action.field' \
     "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-exhaustion-0-batch < "$args_file"
   exhaustion_count=$(jq '[.commands[] | select(.type == "assert_exhaustion")] | length' "$json")
   rm -f "$args_file" "$trap_out"
@@ -528,7 +528,7 @@ test_tables() {
 test_control() {
   coil_bin=${COIL:-coil}
   "$coil_bin" run "$root/tests/wasm/control_return.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     top i32 41 0 \
     from-block i64 42 0 \
     from-loop f32 1110179840 0 \
@@ -538,33 +538,33 @@ test_control() {
     from-if-else i32 4 2 i32 0 i32 9
   echo "focused top-level, block, and loop return checks passed"
   "$coil_bin" run "$root/tests/wasm/control_br.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     branch i32 42 0 \
     outer-branch i32 43 0
   "$coil_bin" run "$root/tests/wasm/control_br_if.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     choose i32 9 1 i32 1 \
     choose i32 13 1 i32 0 \
     outer-choose i32 44 1 i32 1 \
     outer-choose i32 45 1 i32 0
   "$coil_bin" run "$root/tests/wasm/control_br_table.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     branch-table i32 42 1 i32 0 \
     branch-table i32 42 1 i32 10 \
     multi-target i32 43 1 i32 0 \
     multi-target i32 42 1 i32 1 \
     multi-target i32 42 1 i32 10
   "$coil_bin" run "$root/tests/wasm/control_loop.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     count i32 0 1 i32 0 \
     count i32 5 1 i32 5 \
     count i32 20 1 i32 20
   "$coil_bin" run "$root/tests/wasm/control_loop_value.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     unary i32 2 0 \
     binary i32 42 0
   "$coil_bin" run "$root/tests/wasm/control_loop_i64.wasm" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     before-loop i64 1 1 i64 0 \
     before-loop i64 120 1 i64 5
   echo "focused lexical branch, branch-table, and loop continuation checks passed"
@@ -587,13 +587,13 @@ test_control() {
       (.action.args | length | tostring),
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
   echo "return assert_return: 63 checks passed"
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$invalid_out" 2>&1; then
       echo "error: expected WebAssembly validation failure from $file" >&2
       exit 1
@@ -631,13 +631,13 @@ test_loops() {
       (.action.args | length | tostring),
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
   echo "loop assert_return: 66 checks passed"
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$invalid_out" 2>&1; then
       echo "error: expected WebAssembly validation failure from $file" >&2
       exit 1
@@ -651,7 +651,7 @@ test_loops() {
   done
   malformed_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$invalid_out" 2>&1; then
       echo "error: expected malformed loop rejection from $file" >&2
       exit 1
@@ -694,13 +694,13 @@ test_structured_control() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     count=$(jq -r '[.commands[] | select(.type == "assert_return")] | length' "$json")
     return_total=$((return_total + count))
 
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected WebAssembly validation failure from $suite/$file" >&2
         exit 1
@@ -714,7 +714,7 @@ test_structured_control() {
     done
 
     for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected malformed WAT rejection from $suite/$file" >&2
         exit 1
@@ -735,7 +735,7 @@ test_structured_control() {
     ' "$json" > "$args_file"
     while IFS= read -r line; do
       set -- $line
-      if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
            --invoke-scalar "$@" > "$failure_out" 2>&1; then
         echo "error: expected WebAssembly trap from $suite export $1" >&2
         exit 1
@@ -764,7 +764,7 @@ test_start() {
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
 
   for file in 0 1 2; do
-    if "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected invalid start module script.$file.wasm" >&2
       exit 1
@@ -777,7 +777,7 @@ test_start() {
   done
 
   for file in 3 4; do
-    "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang -- \
+    "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch \
       get i32 68 0 \
       inc void 0 0 \
@@ -787,10 +787,10 @@ test_start() {
   done
 
   for file in 5 6 7; do
-    "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang
+    "$coil_bin" run "$dir/script.$file.wasm" --use experiments.wasm.lang/reader
   done
 
-  if "$coil_bin" run "$dir/script.8.wasm" --use experiments.wasm.lang \
+  if "$coil_bin" run "$dir/script.8.wasm" --use experiments.wasm.lang/reader \
        > "$failure_out" 2>&1; then
     echo "error: expected trapping start function" >&2
     exit 1
@@ -832,13 +832,13 @@ test_basic_instructions() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     count=$(jq -r '[.commands[] | select(.type == "assert_return")] | length' "$json")
     return_total=$((return_total + count))
 
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected validation failure from $suite/$file" >&2
         exit 1
@@ -859,7 +859,7 @@ test_basic_instructions() {
     ' "$json" > "$args_file"
     while IFS= read -r line; do
       set -- $line
-      if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
            --invoke-scalar "$@" > "$failure_out" 2>&1; then
         echo "error: expected WebAssembly trap from $suite export $1" >&2
         exit 1
@@ -874,7 +874,7 @@ test_basic_instructions() {
     jq -r '.commands[] | select(.type == "assert_exhaustion") | .action.field' \
       "$json" > "$args_file"
     if [ -s "$args_file" ]; then
-      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
         --assert-exhaustion-0-batch < "$args_file"
       exhaustion_total=$((exhaustion_total + $(jq '[.commands[] | select(.type == "assert_exhaustion")] | length' "$json")))
     fi
@@ -912,13 +912,13 @@ test_evaluation_order() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     count=$(jq -r '[.commands[] | select(.type == "assert_return")] | length' "$json")
     return_total=$((return_total + count))
 
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected validation failure from $suite/$file" >&2
         exit 1
@@ -974,7 +974,7 @@ test_functions() {
           (.action.args[] | .type, .value)
       ' "$json" > "$args_file"
       if [ -s "$args_file" ]; then
-        xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+        xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
           --assert-scalar-batch < "$args_file"
       fi
     done
@@ -982,7 +982,7 @@ test_functions() {
     return_total=$((return_total + count))
 
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected validation failure from $suite/$file" >&2
         exit 1
@@ -996,7 +996,7 @@ test_functions() {
     done
 
     for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected malformed WAT rejection from $suite/$file" >&2
         exit 1
@@ -1026,7 +1026,7 @@ test_functions() {
       set -- $line
       file=$1
       shift
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
            --invoke-scalar "$@" > "$failure_out" 2>&1; then
         echo "error: expected WebAssembly trap from $suite/$file export $1" >&2
         exit 1
@@ -1043,7 +1043,7 @@ test_functions() {
       | .action.field, .action.args[0].value
     ' "$json" > "$args_file"
     if [ -s "$args_file" ]; then
-      xargs "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang/reader -- \
         --assert-exhaustion-i64-batch < "$args_file"
       exhaustion_total=$((exhaustion_total + $(jq '[.commands[] | select(.type == "assert_exhaustion")] | length' "$json")))
     fi
@@ -1079,12 +1079,12 @@ test_globals() {
       (.action.args | length | tostring),
       (.action.args[] | .type, .value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch < "$args_file"
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected global validation failure from $file" >&2
       exit 1
@@ -1099,7 +1099,7 @@ test_globals() {
 
   malformed_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected malformed global binary rejection from $file" >&2
       exit 1
@@ -1112,7 +1112,7 @@ test_globals() {
     malformed_count=$((malformed_count + 1))
   done
 
-  if "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  if "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
        --invoke-scalar as-call_indirect-last 0 > "$failure_out" 2>&1; then
     echo "error: expected global-suite indirect-call trap" >&2
     exit 1
@@ -1155,7 +1155,7 @@ test_memory_instructions() {
 
     if [ "$suite" = memory ]; then
       for file in script.0.wasm script.1.wasm script.2.wasm script.3.wasm; do
-        "$coil_bin" run "$dir/$file" --use experiments.wasm.lang
+        "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader
       done
     fi
 
@@ -1175,7 +1175,7 @@ test_memory_instructions() {
           else empty end
       ' "$json" > "$args_file"
       xargs "$coil_bin" run "$dir/script.0.wasm" \
-        --use experiments.wasm.lang -- --assert-scalar-batch < "$args_file"
+        --use experiments.wasm.lang/reader -- --assert-scalar-batch < "$args_file"
     else
       for file in $(jq -r '
         .commands
@@ -1202,7 +1202,7 @@ test_memory_instructions() {
             (.action.args | length | tostring),
             (.action.args[] | .type, .value)
         ' "$json" > "$args_file"
-        xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+        xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
           --assert-scalar-batch < "$args_file"
       done
     fi
@@ -1210,7 +1210,7 @@ test_memory_instructions() {
     return_total=$((return_total + count))
 
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected validation failure from $suite/$file" >&2
         exit 1
@@ -1224,7 +1224,7 @@ test_memory_instructions() {
     done
 
     for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected malformed module rejection from $suite/$file" >&2
         exit 1
@@ -1254,7 +1254,7 @@ test_memory_instructions() {
       set -- $line
       file=$1
       shift
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
            --invoke-scalar "$@" > "$failure_out" 2>&1; then
         echo "error: expected WebAssembly trap from $suite/$file export $1" >&2
         exit 1
@@ -1295,11 +1295,11 @@ test_types() {
   failure_out=$(mktemp "${TMPDIR:-/tmp}/coil-wasm-type-failure.XXXXXX")
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
 
-  "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang
+  "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang/reader
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected type validation failure from $file" >&2
       exit 1
@@ -1314,7 +1314,7 @@ test_types() {
 
   malformed_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected malformed type rejection from $file" >&2
       exit 1
@@ -1349,7 +1349,7 @@ test_data_segments() {
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
 
   for file in $(jq -r '.commands[] | select(.type == "module") | .filename' "$json"); do
-    "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
       > "$failure_out" 2>&1 || {
         echo "error: valid data module $file failed to instantiate" >&2
         cat "$failure_out" >&2
@@ -1359,7 +1359,7 @@ test_data_segments() {
 
   unlinkable_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_unlinkable") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected data instantiation failure from $file" >&2
       exit 1
@@ -1374,7 +1374,7 @@ test_data_segments() {
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected data validation failure from $file" >&2
       exit 1
@@ -1410,7 +1410,7 @@ test_elements() {
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
 
   for n in $(seq 0 17); do
-    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang \
+    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader \
       > "$failure_out" 2>&1 || {
         echo "error: valid element module script.$n.wasm failed" >&2
         cat "$failure_out" >&2
@@ -1418,15 +1418,15 @@ test_elements() {
       }
   done
 
-  "$coil_bin" run "$dir/script.7.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.7.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch call-7 i32 65 0 call-9 i32 66 0
-  "$coil_bin" run "$dir/script.36.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.36.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch call-overwritten i32 66 0
-  "$coil_bin" run "$dir/script.37.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.37.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch call-overwritten-element i32 66 0
   (cd "$root/tests/wasm/table-linking-interop" && "$coil_bin" run)
 
-  if "$coil_bin" run "$dir/script.38.wasm" --use experiments.wasm.lang -- \
+  if "$coil_bin" run "$dir/script.38.wasm" --use experiments.wasm.lang/reader -- \
        --invoke-scalar call-7 0 > "$failure_out" 2>&1; then
     echo "error: expected uninitialized linked-table element trap" >&2
     exit 1
@@ -1439,7 +1439,7 @@ test_elements() {
 
   unlinkable_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_unlinkable") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected element instantiation failure from $file" >&2
       exit 1
@@ -1454,7 +1454,7 @@ test_elements() {
 
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected element validation failure from $file" >&2
       exit 1
@@ -1490,7 +1490,7 @@ test_imports() {
   (cd "$root/tests/wasm/imports-interop" && "$coil_bin" run)
   echo "imports cross-module function assert_return: 2 checks passed"
   dir="$prepared/imports"
-  "$coil_bin" run "$dir/script.34.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.34.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch \
       get-0 i32 666 0 \
       get-1 i32 666 0 \
@@ -1499,12 +1499,12 @@ test_imports() {
   echo "imports host-global assert_return: 4 checks passed"
 
   for n in 45 46; do
-    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang -- \
+    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch \
         call i32 11 1 i32 1 \
         call i32 22 1 i32 2
     for at in 0 3 100; do
-      if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang -- \
+      if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader -- \
            --invoke-scalar call 1 i32 "$at" > "$failure_out" 2>&1; then
         echo "error: expected imported-table trap from script.$n.wasm at $at" >&2
         exit 1
@@ -1518,12 +1518,12 @@ test_imports() {
   echo "imports host-table: 4 returns and 6 traps passed"
 
   for n in 71 72; do
-    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang -- \
+    "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch \
         load i32 0 1 i32 0 \
         load i32 16 1 i32 10 \
         load i32 1048576 1 i32 8
-    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang -- \
+    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader -- \
          --invoke-scalar load 1 i32 1000000 > "$failure_out" 2>&1; then
       echo "error: expected imported-memory trap from script.$n.wasm" >&2
       exit 1
@@ -1533,7 +1533,7 @@ test_imports() {
       exit 1
     fi
   done
-  "$coil_bin" run "$dir/script.99.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.99.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch \
       grow i32 1 1 i32 0 \
       grow i32 1 1 i32 1 \
@@ -1544,7 +1544,7 @@ test_imports() {
 
   invalid_count=0
   for n in 2 47 48 49 73 74 75; do
-    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected multiple-resource validation failure from script.$n.wasm" >&2
       exit 1
@@ -1557,7 +1557,7 @@ test_imports() {
   done
   spectest_unlinkable_count=0
   for n in 11 31 32 33 38 42 43 44 62 66 70 86 89 90 94 95 96 97 98; do
-    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected spectest import link failure from script.$n.wasm" >&2
       exit 1
@@ -1580,7 +1580,7 @@ test_imports() {
   done
   spectest_valid_count=0
   for n in 53 54 55 56 57 58 59 60 79 80 81 82 83 84; do
-    if ! "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang \
+    if ! "$coil_bin" run "$dir/script.$n.wasm" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: valid spectest import script.$n.wasm failed" >&2
       cat "$failure_out" >&2
@@ -1588,7 +1588,7 @@ test_imports() {
     fi
     spectest_valid_count=$((spectest_valid_count + 1))
   done
-  if ! "$coil_bin" run "$dir/script.116.wasm" --use experiments.wasm.lang \
+  if ! "$coil_bin" run "$dir/script.116.wasm" --use experiments.wasm.lang/reader \
        > "$failure_out" 2>&1; then
     echo "error: valid registered provider script.116.wasm failed" >&2
     cat "$failure_out" >&2
@@ -1611,7 +1611,7 @@ test_imports() {
   done
   malformed_count=0
   for n in $(seq 100 115); do
-    if "$coil_bin" run "$dir/script.$n.wat" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/script.$n.wat" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected malformed import ordering failure from script.$n.wat" >&2
       exit 1
@@ -1706,7 +1706,7 @@ test_encoding() {
     json="$prepared/$suite/script.json"
     dir=${json%/*}
     for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected malformed encoding rejection from $suite/$file" >&2
         exit 1
@@ -1718,7 +1718,7 @@ test_encoding() {
     json="$prepared/$suite/script.json"
     dir=${json%/*}
     for file in $(jq -r '.commands[] | select(.type == "module") | .filename' "$json"); do
-      if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: valid encoded module $suite/$file failed" >&2
         cat "$failure_out" >&2
@@ -1743,16 +1743,16 @@ test_exports() {
   dir=${json%/*}
   failure_out=$(mktemp "${TMPDIR:-/tmp}/coil-wasm-exports-failure.XXXXXX")
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
-  "$coil_bin" run "$dir/script.11.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.11.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch \
       e i32 43 1 i32 42 \
       e i32 43 1 i32 42 \
       e i32 43 1 i32 42
-  "$coil_bin" run "$dir/script.29.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.29.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch e i32 42 0 e i32 42 0 e i32 42 0
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected export validation failure from $file" >&2
       exit 1
@@ -1765,7 +1765,7 @@ test_exports() {
   done
   module_count=0
   for file in $(jq -r '.commands[] | select(.type == "module") | .filename' "$json"); do
-    if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: valid exports module $file failed" >&2
       cat "$failure_out" >&2
@@ -1806,13 +1806,13 @@ test_float_extensions() {
           (.action.args | length | tostring),
           (.action.args[] | .type, .value)
       ' "$json" > "$args_file"
-      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
         --assert-scalar-batch < "$args_file"
       offset=$((offset + 150))
     done
     return_total=$((return_total + count))
     for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected validation failure from $suite/$file" >&2
         exit 1
@@ -1859,7 +1859,7 @@ test_integer_expressions() {
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
     if [ -s "$args_file" ]; then
-      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
         --assert-scalar-batch < "$args_file"
     fi
   done
@@ -1881,7 +1881,7 @@ test_integer_expressions() {
     set -- $line
     file=$1
     shift
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
          --invoke-scalar "$@" > "$failure_out" 2>&1; then
       echo "error: expected integer expression trap from $file export $1" >&2
       exit 1
@@ -1931,13 +1931,13 @@ test_literals() {
           (.action.args[] | .type, .value)
       ' "$json" > "$args_file"
       if [ -s "$args_file" ]; then
-        if ! xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+        if ! xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
              --assert-scalar-batch < "$args_file"; then
           echo "error: literal assertions failed in $suite/$file" >&2
           exit 1
         fi
       else
-        if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+        if ! "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
              > "$failure_out" 2>&1; then
           echo "error: valid literal module $suite/$file failed" >&2
           cat "$failure_out" >&2
@@ -1948,7 +1948,7 @@ test_literals() {
     done
     return_total=$((return_total + $(jq '[.commands[] | select(.type == "assert_return")] | length' "$json")))
     for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
            > "$failure_out" 2>&1; then
         echo "error: expected malformed literal rejection from $suite/$file" >&2
         exit 1
@@ -1975,12 +1975,12 @@ test_names() {
   args_file=$(mktemp "${TMPDIR:-/tmp}/coil-wasm-names.XXXXXX")
   assertion_exe=$(mktemp "${TMPDIR:-/tmp}/coil-wasm-name-assertions.XXXXXX")
   trap 'rm -f "$args_file" "$assertion_exe"' EXIT HUP INT TERM
-  "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch foo i32 0 0
-  "$coil_bin" run "$dir/script.1.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.1.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch foo i32 1 0
   "$coil_bin" build "$dir/script.2.wasm" -o "$assertion_exe" \
-    --use experiments.wasm.lang -- --assert-scalar-batch "" i32 0 0
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch "" i32 0 0
   "$assertion_exe"
   jq -j '
     .commands[6:481][] | select(.type == "assert_return")
@@ -1991,9 +1991,9 @@ test_names() {
       (.action.args[] | .type, "\u0000", .value, "\u0000")
   ' "$json" > "$args_file"
   xargs -0 "$coil_bin" build "$dir/script.2.wasm" -o "$assertion_exe" \
-    --use experiments.wasm.lang -- --assert-scalar-batch < "$args_file"
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch < "$args_file"
   "$assertion_exe"
-  "$coil_bin" run "$dir/script.3.wasm" --use experiments.wasm.lang -- \
+  "$coil_bin" run "$dir/script.3.wasm" --use experiments.wasm.lang/reader -- \
     --assert-scalar-batch print32 void 0 2 i32 42 i32 123
   return_count=$(jq '[.commands[] | select(.type == "assert_return")] | length' "$json")
   module_count=$(jq '[.commands[] | select(.type == "module")] | length' "$json")
@@ -2032,7 +2032,7 @@ test_traps_file() {
     set -- $line
     file=$1
     shift
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
          --invoke-scalar "$@" > "$failure_out" 2>&1; then
       echo "error: expected trap from traps/$file export $1" >&2
       exit 1
@@ -2072,7 +2072,7 @@ test_float_misc() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     offset=$((offset + 150))
   done
@@ -2080,7 +2080,7 @@ test_float_misc() {
     .commands[] | select(.type == "assert_return_canonical_nan")
     | .action.field, (.action.args | length | tostring), (.action.args[].value)
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$wasm" --use experiments.wasm.lang/reader -- \
     --assert-f64-canonical-nan-batch < "$args_file"
   canonical_count=$(jq '[.commands[] | select(.type == "assert_return_canonical_nan")] | length' "$json")
   if [ "$return_count" -ne 439 ] || [ "$canonical_count" -ne 1 ]; then
@@ -2121,10 +2121,10 @@ test_float_expressions() {
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
     if [ -s "$args_file" ]; then
-      xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
         --assert-scalar-batch < "$args_file"
     else
-      "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
         > "$failure_out" 2>&1
     fi
     for assertion in assert_return_canonical_nan assert_return_arithmetic_nan; do
@@ -2147,7 +2147,7 @@ test_float_expressions() {
           else
             mode="--assert-$kind-arithmetic-nan-batch"
           fi
-          xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+          xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
             "$mode" < "$args_file"
         fi
       done
@@ -2197,17 +2197,17 @@ test_float_literals() {
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
     if [ -s "$args_file" ]; then
-      xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+      xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
         --assert-scalar-batch < "$args_file"
     else
-      "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+      "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
         > "$failure_out" 2>&1
     fi
     module_count=$((module_count + 1))
   done
   malformed_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_malformed") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected malformed float literal rejection from $file" >&2
       exit 1
@@ -2251,7 +2251,7 @@ test_float_memory() {
         (.action.args | length | tostring),
         (.action.args[] | .type, .value)
     ' "$json" > "$args_file"
-    xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang -- \
+    xargs "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader -- \
       --assert-scalar-batch < "$args_file"
     module_count=$((module_count + 1))
   done
@@ -2276,7 +2276,7 @@ test_unreached_invalid() {
   trap 'rm -f "$failure_out"' EXIT HUP INT TERM
   invalid_count=0
   for file in $(jq -r '.commands[] | select(.type == "assert_invalid") | .filename' "$json"); do
-    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang \
+    if "$coil_bin" run "$dir/$file" --use experiments.wasm.lang/reader \
          > "$failure_out" 2>&1; then
       echo "error: expected unreachable-code validation failure from $file" >&2
       exit 1
@@ -2307,7 +2307,7 @@ test_skip_stack_guard_page() {
     | select(.type == "assert_exhaustion")
     | .action.field, .action.args[0].value
   ' "$json" > "$args_file"
-  xargs "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang -- \
+  xargs "$coil_bin" run "$dir/script.0.wasm" --use experiments.wasm.lang/reader -- \
     --assert-exhaustion-i32-batch < "$args_file"
   exhaustion_count=$(jq '[.commands[] | select(.type == "assert_exhaustion")] | length' "$json")
   module_count=$(jq '[.commands[] | select(.type == "module")] | length' "$json")
@@ -2323,7 +2323,7 @@ test_skip_stack_guard_page() {
 test_wat() {
   coil_bin=${COIL:-coil}
   "$coil_bin" run "$root/tests/wasm/wat_features.wat" \
-    --use experiments.wasm.lang -- --assert-scalar-batch \
+    --use experiments.wasm.lang/reader -- --assert-scalar-batch \
     named-add i32 42 2 i32 20 i32 22 \
     i32-constant i32 4294967295 0 \
     i64-constant i64 9223372036854775807 0 \

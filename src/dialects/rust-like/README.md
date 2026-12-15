@@ -383,14 +383,14 @@ item `match`(value, arm);
 Convert one native source by loading the converter reader provider:
 
 ```sh
-coil run program.coil --use experiments.rust-like.convert > program.coilrs
+coil run program.coil --use experiments.rust-like.convert/reader > program.coilrs
 ```
 
 Read or build CoilRS through the Rust-like provider:
 
 ```sh
-coil run program.coilrs --use experiments.rust-like.lang
-coil build program.coilrs --use experiments.rust-like.lang -o program
+coil run program.coilrs --use experiments.rust-like.lang/reader
+coil build program.coilrs --use experiments.rust-like.lang/reader -o program
 ```
 
 Convert a checkout into a separate directory:
@@ -407,7 +407,7 @@ inside that checkout at the path the compiler recognizes as a checkout build:
 cd /tmp/coil-rust-like
 mkdir -p build/bin
 coil build src/compiler/main_a64.coilrs \
-    --use experiments.rust-like.lang \
+    --use experiments.rust-like.lang/reader \
     -o build/bin/coil
 build/bin/coil --version
 ```

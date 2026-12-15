@@ -73,7 +73,7 @@ for (const name of ['upstream-example-math.ohm', 'upstream-example-csv.ohm']) {
   });
   const coil = spawnSync(
     'coil',
-    ['run', filename, '--use', 'experiments.ohm.cst', '--backend', 'arm64'],
+    ['run', filename, '--use', 'experiments.ohm.cst/reader', '--backend', 'arm64'],
     {encoding: 'utf8'}
   );
   if (coil.status !== 0) {

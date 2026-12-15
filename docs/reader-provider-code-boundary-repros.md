@@ -47,7 +47,7 @@ Reproduce:
 
 ```sh
 coil run tests/ohm/reader-nested-defn.input \
-  --use experiments.reader_nested_defn_repro.lang
+  --use experiments.reader_nested_defn_repro.lang/reader
 ```
 
 Actual result:
@@ -64,7 +64,7 @@ Control case:
 
 ```sh
 coil run tests/ohm/reader-nested-defn.input \
-  --use experiments.reader_nested_defn_repro.direct
+  --use experiments.reader_nested_defn_repro.direct/reader
 ```
 
 The control exits 0. It performs the same `len` call when the quoted `Code` value
@@ -102,7 +102,7 @@ Reproduce:
 
 ```sh
 coil run tests/ohm/reader-code-get.input \
-  --use experiments.reader_code_get_repro.lang
+  --use experiments.reader_code_get_repro.lang/reader
 ```
 
 Actual result:
@@ -118,7 +118,7 @@ Control case:
 
 ```sh
 coil run tests/ohm/reader-code-get.input \
-  --use experiments.reader_code_get_repro.direct
+  --use experiments.reader_code_get_repro.direct/reader
 ```
 
 The control exits 0. It performs the same `(get context 2)` directly in the

@@ -63,7 +63,7 @@ const coil = spawnSync(
     'run',
     'tests/ohm/matcher-public-dump-runtime.coil',
     '--use',
-    'experiments.ohm.builder-lang',
+    'experiments.ohm.builder-lang/reader',
     '--backend',
     'arm64',
   ],
